@@ -1,21 +1,10 @@
 // LCDesktopModule.m
-// LiveContainer host module （模块）: list installed guest apps, multi-select,
-// and generate home-screen Web Clip icons (.mobileconfig) for the selection.
-//
-// Clean-room implementation using only public iOS APIs plus LiveContainer's
-// documented on-disk layout:
-//   Documents/Applications/<bundle>.app/{Info.plist,LCAppInfo.plist,LCAppIconLight.png}
-//   Documents/Data/Application/<container-folder-name>/
-//   <app-group>/LiveContainer/Applications/...   (shared apps, LC2)
-// Launch URL: livecontainer://livecontainer-launch?bundle-name=<bundle>.app
-//             &container-folder-name=<folder>
-// Profile delivery mirrors LiveContainer's own App Clip route:
-// SFSafariViewController with a data:application/x-apple-aspen-config;base64 URL.
+// LiveContainer host module （模块）: list installed guest apps and
+// generate a per-app shortcut (Open URLs) for the tapped app.
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
-#import <SafariServices/SafariServices.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -78,8 +67,6 @@ static BOOL LCDesktopIsHostProcess(void) {
 @property (nonatomic) BOOL isLocked;
 @property (nonatomic, strong, nullable) UIImage *icon;
 - (NSString *)launchURLString;
-- (NSString *)fastLaunchURLString;
-- (NSDictionary *)registryEntry;
 @end
 
 static NSString *LCDesktopPercentEncode(NSString *value) {
@@ -105,29 +92,6 @@ static NSString *LCDesktopPercentEncode(NSString *value) {
                LCDesktopPercentEncode(self.containerFolderName)];
     }
     return url;
-}
-// Fast-launch URL: route through the generic "LC启动器" shortcut, whose
-// Launch App (App Intent) action starts the guest without the Web Clip
-// Safari hop. The whole launch URL rides in the text input.
-- (NSString *)fastLaunchURLString {
-    return [NSString stringWithFormat:
-        @"shortcuts://run-shortcut?name=%@&input=text&text=%@",
-        LCDesktopPercentEncode(@"LC启动器"),
-        LCDesktopPercentEncode([self launchURLString])];
-}
-- (NSDictionary *)registryEntry {
-    NSMutableDictionary *entry = [@{
-        @"name": self.name ?: @"",
-        @"bundle_name": self.bundleName ?: @"",
-        @"bundle_identifier": self.bundleIdentifier ?: @"",
-        @"launch_url": [self launchURLString],
-        @"shared": @(self.isShared),
-    } mutableCopy];
-    if (self.containerFolderName) entry[@"container_folder_name"] = self.containerFolderName;
-    if (self.containerName) entry[@"container_name"] = self.containerName;
-    NSData *png = self.icon ? UIImagePNGRepresentation(self.icon) : nil;
-    if (png) entry[@"icon_png_base64"] = [png base64EncodedStringWithOptions:0];
-    return entry;
 }
 @end
 
@@ -248,95 +212,6 @@ static NSArray<LCDesktopApp *> *LCDesktopScanApps(void) {
     return apps;
 }
 
-// Registry export: Shortcuts can read this from LiveContainer's Documents
-// folder via Files if profile install ever fails.
-static void LCDesktopWriteRegistry(NSArray<LCDesktopApp *> *apps) {
-    NSMutableArray *entries = [NSMutableArray array];
-    for (LCDesktopApp *app in apps) [entries addObject:[app registryEntry]];
-    NSData *json = [NSJSONSerialization dataWithJSONObject:entries
-        options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:nil];
-    NSString *path = [LCDesktopDocumentsPath()
-        stringByAppendingPathComponent:@"lc-desktop-registry.json"];
-    [json writeToFile:path atomically:YES];
-}
-
-#pragma mark - Profile building
-
-// Web Clip icons render at 180x180 on modern iPhones; shipping the raw
-// (often 1024px) icon bloats the profile and slows install. Center-crop
-// to a 180x180 PNG.
-static NSData *LCDesktopIconPNG180(UIImage *icon) {
-    if (!icon) return nil;
-    CGSize target = CGSizeMake(180, 180);
-    UIGraphicsImageRendererFormat *format =
-        [UIGraphicsImageRendererFormat defaultFormat];
-    format.scale = 1;
-    format.opaque = YES;
-    UIGraphicsImageRenderer *renderer =
-        [[UIGraphicsImageRenderer alloc] initWithSize:target format:format];
-    UIImage *resized = [renderer
-        imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-            CGSize src = icon.size;
-            if (src.width <= 0 || src.height <= 0) return;
-            CGFloat scale = MAX(target.width / src.width,
-                                target.height / src.height);
-            CGSize draw = CGSizeMake(src.width * scale, src.height * scale);
-            CGRect rect = CGRectMake((target.width - draw.width) / 2,
-                                     (target.height - draw.height) / 2,
-                                     draw.width, draw.height);
-            [icon drawInRect:rect];
-        }];
-    return UIImagePNGRepresentation(resized);
-}
-
-static NSDictionary *LCDesktopBuildProfile(NSArray<LCDesktopApp *> *selected,
-                                           BOOL fastLaunch) {
-    NSMutableArray *payloads = [NSMutableArray array];
-    NSMutableArray<NSString *> *names = [NSMutableArray array];
-    for (LCDesktopApp *app in selected) {
-        [names addObject:app.name];
-        NSString *ident = [NSString stringWithFormat:@"com.muse.lcdesktop.%@",
-                           app.bundleName];
-        if (app.containerFolderName.length > 0) {
-            ident = [ident stringByAppendingFormat:@".%@", app.containerFolderName];
-        }
-        NSMutableDictionary *payload = [@{
-            @"FullScreen": @YES,
-            @"IgnoreManifestScope": @YES,
-            @"IsRemovable": @YES,
-            @"Label": app.name,
-            @"PayloadDescription": [NSString stringWithFormat:
-                @"Web Clip for launching %@ (%@) in LiveContainer",
-                app.name, app.bundleName],
-            @"PayloadDisplayName": app.name,
-            @"PayloadIdentifier": ident,
-            @"PayloadType": @"com.apple.webClip.managed",
-            @"PayloadUUID": NSUUID.UUID.UUIDString,
-            @"PayloadVersion": @1,
-            @"Precomposed": @YES,
-            @"URL": fastLaunch ? [app fastLaunchURLString]
-                               : [app launchURLString],
-        } mutableCopy];
-        NSData *png = LCDesktopIconPNG180(app.icon);
-        if (png) payload[@"Icon"] = png;
-        [payloads addObject:payload];
-    }
-    return @{
-        @"ConsentText": @{@"default": [NSString stringWithFormat:
-            @"This profile installs home-screen icons that open %@ in LiveContainer",
-            [names componentsJoinedByString:@", "]]},
-        @"PayloadContent": payloads,
-        @"PayloadDescription": @"Home-screen icons for LiveContainer guest apps",
-        @"PayloadDisplayName": @"LiveContainer 桌面图标",
-        @"PayloadIdentifier": @"com.muse.lcdesktop.profile",
-        @"PayloadOrganization": @"LC Desktop Module",
-        @"PayloadRemovalDisallowed": @NO,
-        @"PayloadType": @"Configuration",
-        @"PayloadUUID": NSUUID.UUID.UUIDString,
-        @"PayloadVersion": @1,
-    };
-}
-
 #pragma mark - Shortcut building / signing
 
 // Per-app shortcut: URL action holding the launch URL, then Open URLs.
@@ -435,10 +310,6 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
 
 @interface LCDesktopListViewController : UITableViewController
 @property (nonatomic, strong) NSArray<LCDesktopApp *> *apps;
-@property (nonatomic, strong) NSMutableSet<NSNumber *> *selectedRows;
-@property (nonatomic, strong) UIBarButtonItem *selectAllItem;
-@property (nonatomic, strong) UIBarButtonItem *generateItem;
-@property (nonatomic) BOOL fastLaunch;
 @property (nonatomic, strong) UIDocumentInteractionController *docController;
 @property (nonatomic) BOOL generatingShortcut;
 @end
@@ -451,25 +322,16 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"添加到桌面";
-    // Fast launch defaults ON; remember the user's choice.
-    id savedFast = [NSUserDefaults.standardUserDefaults
-        objectForKey:@"LCDesktopFastLaunch"];
-    self.fastLaunch = savedFast ? [savedFast boolValue] : YES;
+    self.title = @"生成快捷指令";
     self.apps = LCDesktopScanApps();
-    LCDesktopWriteRegistry(self.apps);
-    self.selectedRows = [NSMutableSet set];
     self.navigationController.navigationBar.prefersLargeTitles = YES;
     self.navigationItem.largeTitleDisplayMode =
         UINavigationItemLargeTitleDisplayModeAlways;
     self.tableView.rowHeight = 56;
     self.tableView.separatorInset = UIEdgeInsetsMake(0, 68, 0, 0);
 
-    // Hint: one profile carries every selected icon, so batch-selecting
-    // avoids installing a profile per app.
     UILabel *hint = [UILabel new];
-    hint.text = @"勾选多个 App 批量生成图标（一个描述文件）；"
-                @"左滑或长按单个 App 可生成快捷指令。";
+    hint.text = @"点选一个 App 生成快捷指令，加到桌面后直接打开。";
     hint.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     hint.textColor = UIColor.secondaryLabelColor;
     hint.numberOfLines = 0;
@@ -485,94 +347,10 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemClose
         target:self action:@selector(closeTapped)];
-    self.selectAllItem = [[UIBarButtonItem alloc]
-        initWithTitle:@"全选" style:UIBarButtonItemStylePlain
-        target:self action:@selector(selectAllTapped)];
-    self.navigationItem.rightBarButtonItem = self.selectAllItem;
-    self.generateItem = [[UIBarButtonItem alloc] initWithTitle:@"生成桌面图标"
-        style:UIBarButtonItemStyleDone target:self action:@selector(generateTapped)];
-    self.toolbarItems = @[
-        [[UIBarButtonItem alloc] initWithTitle:@"导出清单"
-            style:UIBarButtonItemStylePlain target:self action:@selector(exportTapped)],
-        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace
-            target:nil action:nil],
-        self.generateItem,
-    ];
-    [self updateSelectionUI];
-}
-
-- (void)updateSelectionUI {
-    NSUInteger count = self.selectedRows.count;
-    self.generateItem.title = count > 0
-        ? [NSString stringWithFormat:@"生成桌面图标（%lu）", (unsigned long)count]
-        : @"生成桌面图标";
-    self.generateItem.enabled = count > 0;
-    BOOL allSelected = self.apps.count > 0 && count == self.apps.count;
-    self.selectAllItem.title = allSelected ? @"取消全选" : @"全选";
-}
-
-- (void)viewWillAppear:(BOOL)animated {
-    [super viewWillAppear:animated];
-    [self.navigationController setToolbarHidden:NO animated:animated];
 }
 
 - (void)closeTapped {
     [self dismissViewControllerAnimated:YES completion:nil];
-}
-
-- (void)selectAllTapped {
-    BOOL allSelected = self.selectedRows.count == self.apps.count;
-    [self.selectedRows removeAllObjects];
-    if (!allSelected) {
-        for (NSUInteger i = 0; i < self.apps.count; i++) {
-            [self.selectedRows addObject:@(i)];
-        }
-    }
-    [self.tableView reloadData];
-    [self updateSelectionUI];
-}
-
-- (NSArray<LCDesktopApp *> *)selectedApps {
-    NSMutableArray *selected = [NSMutableArray array];
-    for (NSNumber *row in self.selectedRows) {
-        [selected addObject:self.apps[row.unsignedIntegerValue]];
-    }
-    return selected;
-}
-
-- (void)generateTapped {
-    NSArray<LCDesktopApp *> *selected = [self selectedApps];
-    if (selected.count == 0) {
-        [self showAlert:@"先选择至少一个 App"];
-        return;
-    }
-    NSDictionary *profile = LCDesktopBuildProfile(selected, self.fastLaunch);
-    NSError *error = nil;
-    NSData *data = [NSPropertyListSerialization dataWithPropertyList:profile
-        format:NSPropertyListXMLFormat_v1_0 options:0 error:&error];
-    if (!data) {
-        [self showAlert:[NSString stringWithFormat:@"生成失败：%@", error]];
-        return;
-    }
-    // Same delivery LiveContainer uses for App Clip profiles: Safari
-    // downloads the profile, user installs it in Settings.
-    NSString *urlString = [NSString stringWithFormat:
-        @"data:application/x-apple-aspen-config;base64,%@",
-        [data base64EncodedStringWithOptions:0]];
-    NSURL *url = [NSURL URLWithString:urlString];
-    SFSafariViewController *safari =
-        [[SFSafariViewController alloc] initWithURL:url];
-    [self presentViewController:safari animated:YES completion:nil];
-}
-
-- (void)exportTapped {
-    NSString *path = [LCDesktopDocumentsPath()
-        stringByAppendingPathComponent:@"lc-desktop-registry.json"];
-    NSURL *url = [NSURL fileURLWithPath:path];
-    UIActivityViewController *share = [[UIActivityViewController alloc]
-        initWithActivityItems:@[url] applicationActivities:nil];
-    share.popoverPresentationController.barButtonItem = self.toolbarItems.firstObject;
-    [self presentViewController:share animated:YES completion:nil];
 }
 
 #pragma mark Per-app shortcut
@@ -703,7 +481,7 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
 
 - (void)showAlert:(NSString *)message {
     UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:@"桌面图标" message:message
+        alertControllerWithTitle:@"生成快捷指令" message:message
         preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"好"
         style:UIAlertActionStyleDefault handler:nil]];
@@ -729,52 +507,16 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
     }];
 }
 
-- (void)fastLaunchSwitchChanged:(UISwitch *)sender {
-    self.fastLaunch = sender.isOn;
-    [NSUserDefaults.standardUserDefaults setBool:sender.isOn
-                                          forKey:@"LCDesktopFastLaunch"];
-}
-
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 2;
+    return 1;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return section == 0 ? 1 : (NSInteger)self.apps.count;
-}
-
-- (NSString *)tableView:(UITableView *)tableView
-    titleForFooterInSection:(NSInteger)section {
-    if (section == 0) {
-        return @"快速启动经「LC启动器」快捷指令直接启动 App，不绕 Safari；"
-               @"需先导入该快捷指令。关闭则图标直连 LiveContainer。";
-    }
-    return nil;
+    return (NSInteger)self.apps.count;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView
          cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 0) {
-        UITableViewCell *cell =
-            [tableView dequeueReusableCellWithIdentifier:@"fastLaunch"];
-        if (!cell) {
-            cell = [[UITableViewCell alloc]
-                initWithStyle:UITableViewCellStyleSubtitle
-              reuseIdentifier:@"fastLaunch"];
-            cell.selectionStyle = UITableViewCellSelectionStyleNone;
-            UISwitch *toggle = [UISwitch new];
-            [toggle addTarget:self
-                       action:@selector(fastLaunchSwitchChanged:)
-             forControlEvents:UIControlEventValueChanged];
-            cell.accessoryView = toggle;
-        }
-        cell.textLabel.text = @"快速启动";
-        cell.textLabel.font = [UIFont systemFontOfSize:16];
-        cell.detailTextLabel.text = @"经「LC启动器」快捷指令打开";
-        cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
-        ((UISwitch *)cell.accessoryView).on = self.fastLaunch;
-        return cell;
-    }
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"app"];
     if (!cell) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
@@ -790,30 +532,30 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
     cell.detailTextLabel.text = [detail componentsJoinedByString:@" · "];
     cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
     cell.imageView.image = [self roundedIcon:app.icon];
-    cell.tintColor = UIColor.systemBlueColor;
-    cell.accessoryType = [self.selectedRows containsObject:@(indexPath.row)]
-        ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     return cell;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.section == 0) return;
-    NSNumber *row = @(indexPath.row);
-    if ([self.selectedRows containsObject:row]) {
-        [self.selectedRows removeObject:row];
-    } else {
-        [self.selectedRows addObject:row];
-    }
-    [tableView reloadRowsAtIndexPaths:@[indexPath]
-                     withRowAnimation:UITableViewRowAnimationNone];
-    [self updateSelectionUI];
+    LCDesktopApp *app = self.apps[(NSUInteger)indexPath.row];
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"生成快捷指令"
+        message:[NSString stringWithFormat:@"为「%@」生成快捷指令？", app.name]
+        preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"生成"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            [weakSelf generateShortcutForApp:app];
+        }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 // Trailing swipe and long-press both offer the per-app shortcut route.
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
     trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 0) return nil;
     LCDesktopApp *app = self.apps[(NSUInteger)indexPath.row];
     __weak typeof(self) weakSelf = self;
     UIContextualAction *action = [UIContextualAction
@@ -832,7 +574,6 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
 - (UIContextMenuConfiguration *)tableView:(UITableView *)tableView
     contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath
     point:(CGPoint)point {
-    if (indexPath.section == 0) return nil;
     LCDesktopApp *app = self.apps[(NSUInteger)indexPath.row];
     __weak typeof(self) weakSelf = self;
     return [UIContextMenuConfiguration configurationWithIdentifier:nil
