@@ -435,9 +435,9 @@ static UIViewController *LCDesktopTopViewController(void) {
         if ([scene isKindOfClass:UIWindowScene.class] &&
             scene.activationState == UISceneActivationStateForegroundActive) {
             for (UIWindow *candidate in ((UIWindowScene *)scene).windows) {
-                if (candidate.isKeyWindow && candidate != LCDesktopOverlayWindow) {
-                    window = candidate;
-                }
+                if (candidate == LCDesktopOverlayWindow) continue;
+                if (candidate.isKeyWindow) { window = candidate; break; }
+                if (!window && candidate.rootViewController) window = candidate;
             }
         }
     }
