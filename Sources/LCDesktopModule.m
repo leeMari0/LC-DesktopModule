@@ -1,10 +1,13 @@
 // LCDesktopModule.m
-// LiveContainer host module （模块）: list installed guest apps and
-// generate a per-app shortcut (Open URLs) for the tapped app.
+// LiveContainer host module （模块）: list installed guest apps, generate
+// a per-app shortcut (Open URLs), and keep an install ledger （安装台账）
+// recording where each guest app was installed from -- including manual
+// link / local IPA installs that no source browser can see.
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,6 +63,9 @@ static BOOL LCDesktopIsHostProcess(void) {
 @property (nonatomic, copy) NSString *name;
 @property (nonatomic, copy) NSString *bundleName;           // e.g. com.example.app_123456789.app
 @property (nonatomic, copy) NSString *bundleIdentifier;
+@property (nonatomic, copy) NSString *originalBundleIdentifier;
+@property (nonatomic, copy) NSString *version;
+@property (nonatomic, copy) NSString *buildVersion;
 @property (nonatomic, copy, nullable) NSString *containerFolderName;
 @property (nonatomic, copy, nullable) NSString *containerName;
 @property (nonatomic, copy) NSString *bundlePath;
@@ -184,6 +190,13 @@ static void LCDesktopScanFolder(NSString *appsPath, BOOL shared,
             app.name = name;
             app.bundleName = dir;
             app.bundleIdentifier = infoPlist[@"CFBundleIdentifier"] ?: @"";
+            // LC may rewrite the bundle id; the original is what sources
+            // list, so ledger source-matching prefers it. (Key spelling
+            // "LCOrignalBundleIdentifier" is LiveContainer's own.)
+            app.originalBundleIdentifier =
+                lcInfo[@"LCOrignalBundleIdentifier"] ?: @"";
+            app.version = infoPlist[@"CFBundleShortVersionString"] ?: @"";
+            app.buildVersion = infoPlist[@"CFBundleVersion"] ?: @"";
             app.containerFolderName = folder;
             app.containerName = container[@"name"];
             app.bundlePath = bundlePath;
@@ -210,6 +223,731 @@ static NSArray<LCDesktopApp *> *LCDesktopScanApps(void) {
         return [a.name localizedStandardCompare:b.name];
     }];
     return apps;
+}
+
+#pragma mark - Install ledger （安装台账）
+
+// Records every guest app ever seen plus where it was installed from,
+// including installs that bypass any source （手动链接 / 本地 IPA) -- the
+// part source-browser modules cannot see. Stored as JSON in the App
+// Group LiveContainer folder so LiveContainer and LiveContainer2 share
+// one ledger; falls back to Documents when the group path is unknown.
+//
+// Record fields: name, bundleIdentifier, originalBundleIdentifier,
+// bundleName, version, buildVersion, launchURL, installURL, sourceURL,
+// origin (source-match / manual / captured / unknown), firstSeen,
+// lastSeen (ISO-8601), installed (bool), isShared (bool).
+// Uninstalled apps keep their record with installed=false.
+//
+// installURL provenance, most trustworthy first: captured (the actual
+// download URL observed in-process at install time) and manual (user
+// pasted it) are never overwritten by source-match (inferred by matching
+// bundle id + version against the user's added AltStore sources).
+
+static NSString *LCDesktopISODateString(NSDate *date) {
+    static NSISO8601DateFormatter *formatter = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        formatter = [NSISO8601DateFormatter new];
+        formatter.formatOptions = NSISO8601DateFormatWithInternetDateTime;
+    });
+    return [formatter stringFromDate:date] ?: @"";
+}
+
+static NSDate *LCDesktopDateFromISOString(NSString *string) {
+    if (![string isKindOfClass:NSString.class] || string.length == 0) return nil;
+    static NSISO8601DateFormatter *formatter = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        formatter = [NSISO8601DateFormatter new];
+        formatter.formatOptions = NSISO8601DateFormatWithInternetDateTime;
+    });
+    return [formatter dateFromString:string];
+}
+
+static NSString *LCDesktopOriginLabel(NSString *origin) {
+    if ([origin isEqualToString:@"captured"]) return @"安装时捕获";
+    if ([origin isEqualToString:@"manual"]) return @"手动补录";
+    if ([origin isEqualToString:@"source-match"]) return @"源匹配推断";
+    return @"未记录";
+}
+
+@interface LCDesktopLedger : NSObject
+@property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *records;
+@property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *pending;
++ (instancetype)sharedLedger;
+- (void)loadIfNeeded;
+- (void)save;
+- (void)syncWithApps:(NSArray<LCDesktopApp *> *)apps;
+- (NSMutableDictionary *)recordForBundleName:(NSString *)bundleName;
+- (NSArray<NSMutableDictionary *> *)uninstalledRecords;
+- (void)recordPendingURLString:(NSString *)urlString;
+- (void)applyManualInstallURL:(NSString *)urlString
+                    forRecord:(NSMutableDictionary *)record;
+- (void)associatePendingURLString:(NSString *)urlString
+                        forRecord:(NSMutableDictionary *)record;
+- (void)refreshSourceMatchesWithCompletion:(void (^)(BOOL changed))completion;
+- (NSURL *)exportFileURL;
+- (BOOL)importLedgerData:(NSData *)data error:(NSError **)error;
+@end
+
+@interface LCDesktopLedger ()
+@property (nonatomic) BOOL loaded;
+@property (nonatomic, copy) NSString *filePath;
+@property (nonatomic, copy) NSString *createdAt;
+@property (nonatomic) NSInteger syncCount;
+@end
+
+@implementation LCDesktopLedger
+
++ (instancetype)sharedLedger {
+    static LCDesktopLedger *shared = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ shared = [LCDesktopLedger new]; });
+    return shared;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _records = [NSMutableArray array];
+        _pending = [NSMutableArray array];
+    }
+    return self;
+}
+
+- (NSString *)ledgerFilePath {
+    if (self.filePath) return self.filePath;
+    NSString *sharedRoot = LCDesktopSharedRootPath();
+    NSString *dir = sharedRoot ?: LCDesktopDocumentsPath();
+    self.filePath = [dir stringByAppendingPathComponent:@"LCDesktopLedger.json"];
+    return self.filePath;
+}
+
+- (void)loadIfNeeded {
+    if (self.loaded) return;
+    self.loaded = YES;
+    NSData *data = [NSData dataWithContentsOfFile:[self ledgerFilePath]];
+    if (!data) {
+        self.createdAt = LCDesktopISODateString([NSDate date]);
+        return;
+    }
+    NSDictionary *root = [NSJSONSerialization JSONObjectWithData:data
+        options:0 error:nil];
+    if (![root isKindOfClass:NSDictionary.class]) {
+        self.createdAt = LCDesktopISODateString([NSDate date]);
+        return;
+    }
+    self.createdAt = root[@"createdAt"] ?: LCDesktopISODateString([NSDate date]);
+    self.syncCount = [root[@"syncCount"] integerValue];
+    for (NSDictionary *record in root[@"records"] ?: @[]) {
+        if ([record isKindOfClass:NSDictionary.class]) {
+            [self.records addObject:[record mutableCopy]];
+        }
+    }
+    for (NSDictionary *entry in root[@"pending"] ?: @[]) {
+        if ([entry isKindOfClass:NSDictionary.class] &&
+            [entry[@"url"] isKindOfClass:NSString.class]) {
+            [self.pending addObject:[entry mutableCopy]];
+        }
+    }
+}
+
+- (NSData *)serializedDataPretty:(BOOL)pretty {
+    NSDictionary *root = @{
+        @"version": @1,
+        @"createdAt": self.createdAt ?: LCDesktopISODateString([NSDate date]),
+        @"syncCount": @(self.syncCount),
+        @"records": self.records ?: @[],
+        @"pending": self.pending ?: @[],
+    };
+    NSJSONWritingOptions options = pretty
+        ? (NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys) : 0;
+    return [NSJSONSerialization dataWithJSONObject:root options:options error:nil];
+}
+
+- (void)save {
+    [self loadIfNeeded];
+    NSData *data = [self serializedDataPretty:NO];
+    if (!data) return;
+    NSString *path = [self ledgerFilePath];
+    [NSFileManager.defaultManager
+        createDirectoryAtPath:path.stringByDeletingLastPathComponent
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    [data writeToFile:path atomically:YES];
+}
+
+- (NSMutableDictionary *)recordForBundleName:(NSString *)bundleName {
+    [self loadIfNeeded];
+    for (NSMutableDictionary *record in self.records) {
+        if ([record[@"bundleName"] isEqualToString:bundleName]) return record;
+    }
+    return nil;
+}
+
+- (NSArray<NSMutableDictionary *> *)uninstalledRecords {
+    [self loadIfNeeded];
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSMutableDictionary *record in self.records) {
+        if (![record[@"installed"] boolValue]) [out addObject:record];
+    }
+    [out sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [(a[@"name"] ?: @"") localizedStandardCompare:(b[@"name"] ?: @"")];
+    }];
+    return out;
+}
+
+// Most recent pending download inside [earliest, now], or nil.
+- (NSMutableDictionary *)latestPendingSince:(NSDate *)earliest {
+    NSMutableDictionary *best = nil;
+    NSDate *bestDate = nil;
+    for (NSMutableDictionary *entry in self.pending) {
+        NSDate *date = LCDesktopDateFromISOString(entry[@"time"]);
+        if (!date) continue;
+        if (earliest && [date compare:earliest] == NSOrderedAscending) continue;
+        if (!bestDate || [date compare:bestDate] == NSOrderedDescending) {
+            best = entry;
+            bestDate = date;
+        }
+    }
+    return best;
+}
+
+- (void)prunePending {
+    NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:-7 * 24 * 3600];
+    NSMutableArray *kept = [NSMutableArray array];
+    for (NSMutableDictionary *entry in self.pending) {
+        NSDate *date = LCDesktopDateFromISOString(entry[@"time"]);
+        if (date && [date compare:cutoff] != NSOrderedAscending) {
+            [kept addObject:entry];
+        }
+    }
+    while (kept.count > 50) [kept removeObjectAtIndex:0];
+    self.pending = kept;
+}
+
+// Upsert the scanned apps into the ledger. New bundles and version
+// changes adopt the most recent captured download URL (origin=captured).
+// The very first sync never adopts: every pre-existing app looks "new"
+// then, and a stray pending URL would land on the wrong app. It stays
+// in pending for manual association from the detail page instead.
+- (void)syncWithApps:(NSArray<LCDesktopApp *> *)apps {
+    [self loadIfNeeded];
+    NSDate *now = [NSDate date];
+    NSString *nowString = LCDesktopISODateString(now);
+    BOOL firstSync = (self.syncCount == 0);
+    self.syncCount += 1;
+
+    // One ledger row per bundle; the scan emits one row per container.
+    NSMutableDictionary<NSString *, LCDesktopApp *> *byBundleName =
+        [NSMutableDictionary dictionary];
+    for (LCDesktopApp *app in apps) {
+        if (app.bundleName.length > 0 && !byBundleName[app.bundleName]) {
+            byBundleName[app.bundleName] = app;
+        }
+    }
+
+    for (NSString *bundleName in byBundleName) {
+        LCDesktopApp *app = byBundleName[bundleName];
+        NSMutableDictionary *record = [self recordForBundleName:bundleName];
+        BOOL isNew = (record == nil);
+        NSString *previousLastSeen = record[@"lastSeen"];
+        BOOL versionChanged = NO;
+        if (isNew) {
+            record = [NSMutableDictionary dictionary];
+            record[@"bundleName"] = bundleName;
+            record[@"firstSeen"] = nowString;
+            record[@"origin"] = @"unknown";
+            record[@"installURL"] = @"";
+            record[@"sourceURL"] = @"";
+            // Reinstall under a new bundle folder (…_<timestamp>.app):
+            // carry the link over from the vanished record of the same
+            // app instead of starting from unknown.
+            NSMutableDictionary *donor = nil;
+            for (NSMutableDictionary *candidate in self.records) {
+                if (byBundleName[candidate[@"bundleName"] ?: @""]) continue;
+                BOOL sameApp =
+                    (app.bundleIdentifier.length > 0 &&
+                     [candidate[@"bundleIdentifier"]
+                         isEqualToString:app.bundleIdentifier]) ||
+                    (app.originalBundleIdentifier.length > 0 &&
+                     [candidate[@"originalBundleIdentifier"]
+                         isEqualToString:app.originalBundleIdentifier]);
+                if (!sameApp) continue;
+                if (!donor ||
+                    [(candidate[@"lastSeen"] ?: @"")
+                        compare:(donor[@"lastSeen"] ?: @"")] == NSOrderedDescending) {
+                    donor = candidate;
+                }
+            }
+            if (donor && [donor[@"installURL"] length] > 0) {
+                record[@"installURL"] = donor[@"installURL"];
+                record[@"sourceURL"] = donor[@"sourceURL"] ?: @"";
+                record[@"origin"] = donor[@"origin"] ?: @"unknown";
+                if (donor[@"firstSeen"]) record[@"firstSeen"] = donor[@"firstSeen"];
+            }
+            [self.records addObject:record];
+        } else {
+            versionChanged =
+                ![record[@"version"] isEqualToString:(app.version ?: @"")] ||
+                ![record[@"buildVersion"] isEqualToString:(app.buildVersion ?: @"")];
+        }
+
+        record[@"name"] = app.name ?: @"";
+        record[@"bundleIdentifier"] = app.bundleIdentifier ?: @"";
+        record[@"originalBundleIdentifier"] = app.originalBundleIdentifier ?: @"";
+        record[@"version"] = app.version ?: @"";
+        record[@"buildVersion"] = app.buildVersion ?: @"";
+        record[@"launchURL"] = [app launchURLString];
+        record[@"isShared"] = @(app.isShared);
+        // Private apps are only visible to their own instance; remember
+        // the owner so the other instance's sync does not mark them
+        // uninstalled (the ledger file itself is shared via App Group).
+        record[@"privateOwner"] = app.isShared
+            ? @"" : (NSBundle.mainBundle.bundleIdentifier ?: @"");
+        record[@"installed"] = @YES;
+        record[@"lastSeen"] = nowString;
+
+        BOOL carriedLink = isNew && [record[@"installURL"] length] > 0 &&
+            ([record[@"origin"] isEqualToString:@"manual"] ||
+             [record[@"origin"] isEqualToString:@"captured"]);
+        if (!firstSync && !carriedLink && (isNew || versionChanged)) {
+            NSDate *earliest = [now dateByAddingTimeInterval:-2 * 3600];
+            if (versionChanged && previousLastSeen) {
+                NSDate *seen = LCDesktopDateFromISOString(previousLastSeen);
+                if (seen) {
+                    NSDate *bound = [seen dateByAddingTimeInterval:-120];
+                    if ([bound compare:earliest] == NSOrderedDescending) {
+                        earliest = bound;
+                    }
+                }
+            }
+            NSMutableDictionary *pending = [self latestPendingSince:earliest];
+            if (pending) {
+                record[@"installURL"] = pending[@"url"];
+                record[@"origin"] = @"captured";
+                [self.pending removeObject:pending];
+            }
+        }
+    }
+
+    NSString *instanceId = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    for (NSMutableDictionary *record in self.records) {
+        if (byBundleName[record[@"bundleName"] ?: @""]) continue;
+        NSString *owner = record[@"privateOwner"] ?: @"";
+        BOOL visibleHere = [record[@"isShared"] boolValue] ||
+            owner.length == 0 || [owner isEqualToString:instanceId];
+        if (visibleHere) {
+            record[@"installed"] = @NO; // keep the record, mark uninstalled
+        }
+    }
+    [self prunePending];
+    [self save];
+}
+
+- (void)recordPendingURLString:(NSString *)urlString {
+    if (urlString.length == 0) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self loadIfNeeded];
+        if ([[self sourceURLStrings] containsObject:urlString]) return;
+        // The same download often surfaces through several NSURLSession
+        // entry points; collapse repeats inside a few seconds.
+        NSDate *recent = [NSDate dateWithTimeIntervalSinceNow:-10];
+        for (NSDictionary *entry in self.pending) {
+            if ([entry[@"url"] isEqualToString:urlString]) {
+                NSDate *date = LCDesktopDateFromISOString(entry[@"time"]);
+                if (date && [date compare:recent] != NSOrderedAscending) return;
+            }
+        }
+        [self.pending addObject:[@{
+            @"url": urlString,
+            @"time": LCDesktopISODateString([NSDate date]),
+        } mutableCopy]];
+        [self prunePending];
+        [self save];
+    });
+}
+
+- (void)applyManualInstallURL:(NSString *)urlString
+                    forRecord:(NSMutableDictionary *)record {
+    [self loadIfNeeded];
+    NSString *trimmed = [urlString
+        stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+    record[@"installURL"] = trimmed;
+    record[@"origin"] = trimmed.length > 0 ? @"manual" : @"unknown";
+    if (trimmed.length == 0) record[@"sourceURL"] = @"";
+    [self save];
+}
+
+- (void)associatePendingURLString:(NSString *)urlString
+                        forRecord:(NSMutableDictionary *)record {
+    [self loadIfNeeded];
+    record[@"installURL"] = urlString ?: @"";
+    record[@"origin"] = @"captured";
+    NSMutableArray *kept = [NSMutableArray array];
+    for (NSMutableDictionary *entry in self.pending) {
+        if (![entry[@"url"] isEqualToString:urlString]) [kept addObject:entry];
+    }
+    self.pending = kept;
+    [self save];
+}
+
+#pragma mark Source matching
+
+// Source URLs LiveContainer itself persists (LCAltStoreSourcesView writes
+// [String] under this key). Fall back to scanning the preferences folder
+// in case the host defaults domain differs (combined SideStore build).
+- (NSArray<NSString *> *)sourceURLStrings {
+    id value = [NSUserDefaults.standardUserDefaults
+        objectForKey:@"LCAltStoreSourceURLs"];
+    NSMutableArray<NSString *> *urls = [NSMutableArray array];
+    if ([value isKindOfClass:NSArray.class]) {
+        for (id entry in (NSArray *)value) {
+            if ([entry isKindOfClass:NSString.class] &&
+                [(NSString *)entry length] > 0) {
+                [urls addObject:entry];
+            }
+        }
+    }
+    if (urls.count > 0) return urls;
+    NSString *prefs = [[LCDesktopDocumentsPath()
+        stringByDeletingLastPathComponent]
+        stringByAppendingPathComponent:@"Library/Preferences"];
+    NSArray<NSString *> *files = [NSFileManager.defaultManager
+        contentsOfDirectoryAtPath:prefs error:nil];
+    for (NSString *file in files ?: @[]) {
+        if (![file hasSuffix:@".plist"]) continue;
+        NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:
+            [prefs stringByAppendingPathComponent:file]];
+        id entries = plist[@"LCAltStoreSourceURLs"];
+        if (![entries isKindOfClass:NSArray.class]) continue;
+        for (id entry in (NSArray *)entries) {
+            if ([entry isKindOfClass:NSString.class] &&
+                [(NSString *)entry length] > 0 &&
+                ![urls containsObject:entry]) {
+                [urls addObject:entry];
+            }
+        }
+    }
+    return urls;
+}
+
+// Flatten one AltStore source JSON into candidates:
+// bundleIdentifier -> [ {sourceURL, downloadURL, version}, ... ]
+// Handles both versions[] and the legacy top-level downloadURL shape.
+- (void)collectCandidatesFromSourceJSON:(NSDictionary *)json
+                              sourceURL:(NSString *)sourceURL
+                                   into:(NSMutableDictionary *)candidates {
+    NSArray *apps = json[@"apps"];
+    if (![apps isKindOfClass:NSArray.class]) return;
+    for (NSDictionary *app in apps) {
+        if (![app isKindOfClass:NSDictionary.class]) continue;
+        NSString *bundleId = app[@"bundleIdentifier"];
+        if (![bundleId isKindOfClass:NSString.class] || bundleId.length == 0) {
+            continue;
+        }
+        NSMutableArray *list = candidates[bundleId];
+        if (!list) {
+            list = [NSMutableArray array];
+            candidates[bundleId] = list;
+        }
+        NSArray *versions = app[@"versions"];
+        if ([versions isKindOfClass:NSArray.class] && versions.count > 0) {
+            for (NSDictionary *version in versions) {
+                if (![version isKindOfClass:NSDictionary.class]) continue;
+                NSString *download = version[@"downloadURL"];
+                if (![download isKindOfClass:NSString.class] ||
+                    download.length == 0) continue;
+                [list addObject:@{
+                    @"sourceURL": sourceURL,
+                    @"downloadURL": download,
+                    @"version": [version[@"version"] isKindOfClass:NSString.class]
+                        ? version[@"version"] : @"",
+                }];
+            }
+        } else {
+            NSString *download = app[@"downloadURL"];
+            if ([download isKindOfClass:NSString.class] && download.length > 0) {
+                [list addObject:@{
+                    @"sourceURL": sourceURL,
+                    @"downloadURL": download,
+                    @"version": [app[@"version"] isKindOfClass:NSString.class]
+                        ? app[@"version"] : @"",
+                }];
+            }
+        }
+    }
+}
+
+// Fetch every added source (async, failures silent) and backfill
+// installURL/sourceURL for installed records that have no manual or
+// captured link. Prefers the candidate whose version equals the
+// installed version; otherwise the first candidate wins.
+- (void)refreshSourceMatchesWithCompletion:(void (^)(BOOL changed))completion {
+    [self loadIfNeeded];
+    // Opening/closing the list repeatedly should not hammer the sources.
+    static NSDate *lastFetch = nil;
+    if (lastFetch && [lastFetch timeIntervalSinceNow] > -300) {
+        if (completion) completion(NO);
+        return;
+    }
+    lastFetch = [NSDate date];
+    NSArray<NSString *> *sourceURLs = [self sourceURLStrings];
+    if (sourceURLs.count == 0) {
+        if (completion) completion(NO);
+        return;
+    }
+    NSMutableDictionary *candidates = [NSMutableDictionary dictionary];
+    dispatch_group_t group = dispatch_group_create();
+    NSObject *lock = [NSObject new];
+    for (NSString *sourceURL in sourceURLs) {
+        NSURL *url = [NSURL URLWithString:sourceURL];
+        if (!url) continue;
+        if (url.isFileURL) {
+            NSData *data = [NSData dataWithContentsOfURL:url];
+            NSDictionary *json = data
+                ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil]
+                : nil;
+            if ([json isKindOfClass:NSDictionary.class]) {
+                @synchronized (lock) {
+                    [self collectCandidatesFromSourceJSON:json
+                        sourceURL:sourceURL into:candidates];
+                }
+            }
+            continue;
+        }
+        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+        request.timeoutInterval = 15;
+        dispatch_group_enter(group);
+        [[NSURLSession.sharedSession dataTaskWithRequest:request
+            completionHandler:^(NSData *data, NSURLResponse *response,
+                                NSError *error) {
+            if (data && !error) {
+                NSDictionary *json = [NSJSONSerialization
+                    JSONObjectWithData:data options:0 error:nil];
+                if ([json isKindOfClass:NSDictionary.class]) {
+                    @synchronized (lock) {
+                        [self collectCandidatesFromSourceJSON:json
+                            sourceURL:sourceURL into:candidates];
+                    }
+                }
+            }
+            dispatch_group_leave(group);
+        }] resume];
+    }
+    dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+        BOOL changed = NO;
+        for (NSMutableDictionary *record in self.records) {
+            if (![record[@"installed"] boolValue]) continue;
+            NSString *origin = record[@"origin"] ?: @"unknown";
+            if ([origin isEqualToString:@"manual"] ||
+                [origin isEqualToString:@"captured"]) continue;
+            NSArray<NSDictionary *> *matches = nil;
+            for (NSString *key in @[record[@"originalBundleIdentifier"] ?: @"",
+                                    record[@"bundleIdentifier"] ?: @""]) {
+                if (key.length > 0 && candidates[key]) {
+                    matches = candidates[key];
+                    break;
+                }
+            }
+            if (!matches) {
+                // LiveContainer may rewrite the bundle id with a team
+                // suffix; accept sourceId + "." prefix matches.
+                NSString *bundleId = record[@"bundleIdentifier"] ?: @"";
+                for (NSString *key in candidates) {
+                    if ([bundleId hasPrefix:[key stringByAppendingString:@"."]]) {
+                        matches = candidates[key];
+                        break;
+                    }
+                }
+            }
+            if (matches.count == 0) continue;
+            NSDictionary *chosen = matches.firstObject;
+            for (NSDictionary *candidate in matches) {
+                if ([candidate[@"version"] isEqualToString:(record[@"version"] ?: @"")] &&
+                    [record[@"version"] length] > 0) {
+                    chosen = candidate;
+                    break;
+                }
+            }
+            if (![record[@"installURL"] isEqualToString:chosen[@"downloadURL"]] ||
+                ![record[@"sourceURL"] isEqualToString:chosen[@"sourceURL"]] ||
+                ![origin isEqualToString:@"source-match"]) {
+                record[@"installURL"] = chosen[@"downloadURL"];
+                record[@"sourceURL"] = chosen[@"sourceURL"];
+                record[@"origin"] = @"source-match";
+                changed = YES;
+            }
+        }
+        if (changed) [self save];
+        if (completion) completion(changed);
+    });
+}
+
+#pragma mark Export / import
+
+- (NSURL *)exportFileURL {
+    [self loadIfNeeded];
+    NSData *data = [self serializedDataPretty:YES];
+    if (!data) return nil;
+    NSString *path = [NSTemporaryDirectory()
+        stringByAppendingPathComponent:@"LCDesktopLedger.json"];
+    if (![data writeToFile:path atomically:YES]) return nil;
+    return [NSURL fileURLWithPath:path];
+}
+
+// Merge an exported ledger back in (no UI in v1; kept ready for a
+// restore entry point). Manual/captured links win over inferred ones.
+- (BOOL)importLedgerData:(NSData *)data error:(NSError **)error {
+    [self loadIfNeeded];
+    NSDictionary *root = [NSJSONSerialization JSONObjectWithData:data
+        options:0 error:error];
+    if (![root isKindOfClass:NSDictionary.class] ||
+        ![root[@"records"] isKindOfClass:NSArray.class]) {
+        if (error && !*error) {
+            *error = [NSError errorWithDomain:@"LCDesktopLedger" code:1
+                userInfo:@{NSLocalizedDescriptionKey: @"台账文件格式不对"}];
+        }
+        return NO;
+    }
+    for (NSDictionary *incoming in root[@"records"]) {
+        if (![incoming isKindOfClass:NSDictionary.class]) continue;
+        NSString *bundleName = incoming[@"bundleName"];
+        if (![bundleName isKindOfClass:NSString.class] || bundleName.length == 0) {
+            continue;
+        }
+        NSMutableDictionary *existing = [self recordForBundleName:bundleName];
+        if (!existing) {
+            NSMutableDictionary *record = [incoming mutableCopy];
+            record[@"installed"] = @NO; // next sync re-marks what exists
+            [self.records addObject:record];
+            continue;
+        }
+        BOOL existingStrong =
+            [existing[@"origin"] isEqualToString:@"manual"] ||
+            [existing[@"origin"] isEqualToString:@"captured"];
+        if (!existingStrong && [incoming[@"installURL"] length] > 0) {
+            existing[@"installURL"] = incoming[@"installURL"];
+            existing[@"sourceURL"] = incoming[@"sourceURL"] ?: @"";
+            existing[@"origin"] = incoming[@"origin"] ?: @"unknown";
+        }
+    }
+    [self save];
+    return YES;
+}
+
+@end
+
+#pragma mark - Install download capture
+
+// Observe (never intercept or modify) download/data task creation in the
+// host process and remember IPA-like URLs. LiveContainer's install-from-
+// URL, itms-services handling and source modules' self-download all run
+// in this process, so the URL that actually gets installed is seen here
+// even when the install started outside any source. The next ledger
+// sync attaches it to the new/updated app. Local-file installs create
+// no network task and simply stay unknown until manually filled in.
+static BOOL LCDesktopShouldCaptureURL(NSURL *url) {
+    if (!url) return NO;
+    NSString *scheme = url.scheme.lowercaseString ?: @"";
+    if ([scheme isEqualToString:@"itms-services"]) return YES;
+    if (![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"]) {
+        return NO;
+    }
+    NSString *ext = url.pathExtension.lowercaseString ?: @"";
+    if ([ext isEqualToString:@"ipa"] || [ext isEqualToString:@"plist"]) return YES;
+    NSString *query = url.query.lowercaseString ?: @"";
+    return [query containsString:@".ipa"];
+}
+
+static void LCDesktopCaptureURL(NSURL *url) {
+    if (!LCDesktopShouldCaptureURL(url)) return;
+    [LCDesktopLedger.sharedLedger recordPendingURLString:url.absoluteString];
+}
+
+@interface NSURLSession (LCDesktopCapture)
+- (NSURLSessionDataTask *)lcd_dataTaskWithURL:(NSURL *)url;
+- (NSURLSessionDataTask *)lcd_dataTaskWithRequest:(NSURLRequest *)request;
+- (NSURLSessionDataTask *)lcd_dataTaskWithURL:(NSURL *)url
+    completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))handler;
+- (NSURLSessionDataTask *)lcd_dataTaskWithRequest:(NSURLRequest *)request
+    completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))handler;
+- (NSURLSessionDownloadTask *)lcd_downloadTaskWithURL:(NSURL *)url;
+- (NSURLSessionDownloadTask *)lcd_downloadTaskWithRequest:(NSURLRequest *)request;
+- (NSURLSessionDownloadTask *)lcd_downloadTaskWithURL:(NSURL *)url
+    completionHandler:(void (^)(NSURL *, NSURLResponse *, NSError *))handler;
+- (NSURLSessionDownloadTask *)lcd_downloadTaskWithRequest:(NSURLRequest *)request
+    completionHandler:(void (^)(NSURL *, NSURLResponse *, NSError *))handler;
+@end
+
+@implementation NSURLSession (LCDesktopCapture)
+
+- (NSURLSessionDataTask *)lcd_dataTaskWithURL:(NSURL *)url {
+    LCDesktopCaptureURL(url);
+    return [self lcd_dataTaskWithURL:url];
+}
+- (NSURLSessionDataTask *)lcd_dataTaskWithRequest:(NSURLRequest *)request {
+    LCDesktopCaptureURL(request.URL);
+    return [self lcd_dataTaskWithRequest:request];
+}
+- (NSURLSessionDataTask *)lcd_dataTaskWithURL:(NSURL *)url
+    completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))handler {
+    LCDesktopCaptureURL(url);
+    return [self lcd_dataTaskWithURL:url completionHandler:handler];
+}
+- (NSURLSessionDataTask *)lcd_dataTaskWithRequest:(NSURLRequest *)request
+    completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))handler {
+    LCDesktopCaptureURL(request.URL);
+    return [self lcd_dataTaskWithRequest:request completionHandler:handler];
+}
+- (NSURLSessionDownloadTask *)lcd_downloadTaskWithURL:(NSURL *)url {
+    LCDesktopCaptureURL(url);
+    return [self lcd_downloadTaskWithURL:url];
+}
+- (NSURLSessionDownloadTask *)lcd_downloadTaskWithRequest:(NSURLRequest *)request {
+    LCDesktopCaptureURL(request.URL);
+    return [self lcd_downloadTaskWithRequest:request];
+}
+- (NSURLSessionDownloadTask *)lcd_downloadTaskWithURL:(NSURL *)url
+    completionHandler:(void (^)(NSURL *, NSURLResponse *, NSError *))handler {
+    LCDesktopCaptureURL(url);
+    return [self lcd_downloadTaskWithURL:url completionHandler:handler];
+}
+- (NSURLSessionDownloadTask *)lcd_downloadTaskWithRequest:(NSURLRequest *)request
+    completionHandler:(void (^)(NSURL *, NSURLResponse *, NSError *))handler {
+    LCDesktopCaptureURL(request.URL);
+    return [self lcd_downloadTaskWithRequest:request completionHandler:handler];
+}
+
+@end
+
+// Exchange each pair exactly once; missing methods are skipped so a
+// future OS/LC change degrades to "no capture" instead of a crash.
+static void LCDesktopInstallCaptureHooks(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSArray<NSString *> *names = @[
+            @"dataTaskWithURL:", @"dataTaskWithRequest:",
+            @"dataTaskWithURL:completionHandler:",
+            @"dataTaskWithRequest:completionHandler:",
+            @"downloadTaskWithURL:", @"downloadTaskWithRequest:",
+            @"downloadTaskWithURL:completionHandler:",
+            @"downloadTaskWithRequest:completionHandler:",
+        ];
+        for (NSString *name in names) {
+            SEL original = NSSelectorFromString(name);
+            SEL swizzled = NSSelectorFromString(
+                [@"lcd_" stringByAppendingString:name]);
+            Method originalMethod =
+                class_getInstanceMethod(NSURLSession.class, original);
+            Method swizzledMethod =
+                class_getInstanceMethod(NSURLSession.class, swizzled);
+            if (originalMethod && swizzledMethod) {
+                method_exchangeImplementations(originalMethod, swizzledMethod);
+            }
+        }
+    });
 }
 
 #pragma mark - Shortcut building / signing
@@ -306,12 +1044,297 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
     }] resume];
 }
 
+#pragma mark - Ledger detail
+
+// One app's ledger record: identity, install link + provenance, and the
+// actions （生成快捷指令 / 复制 / 补录 / 关联捕获记录）. Works for
+// uninstalled records too (app == nil), minus shortcut generation.
+@interface LCDesktopDetailViewController : UITableViewController
+@property (nonatomic, strong) NSMutableDictionary *record;
+@property (nonatomic, strong, nullable) LCDesktopApp *app;
+@property (nonatomic, copy, nullable) void (^onGenerateShortcut)(LCDesktopApp *app);
+- (instancetype)initWithRecord:(NSMutableDictionary *)record
+                           app:(LCDesktopApp *)app;
+@end
+
+@implementation LCDesktopDetailViewController
+
+- (instancetype)initWithRecord:(NSMutableDictionary *)record
+                           app:(LCDesktopApp *)app {
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    if (self) {
+        _record = record;
+        _app = app;
+    }
+    return self;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = self.record[@"name"] ?: @"App";
+    self.navigationItem.largeTitleDisplayMode =
+        UINavigationItemLargeTitleDisplayModeNever;
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 48;
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self.tableView reloadData];
+}
+
+// Row model rebuilt on demand so edits show immediately.
+- (NSArray<NSArray<NSDictionary *> *> *)sections {
+    NSMutableDictionary *record = self.record;
+    NSString *installURL = record[@"installURL"] ?: @"";
+    NSString *sourceURL = record[@"sourceURL"] ?: @"";
+    NSMutableArray *info = [NSMutableArray array];
+    NSString *version = record[@"version"] ?: @"";
+    if ([record[@"buildVersion"] length] > 0) {
+        version = [NSString stringWithFormat:@"%@ (%@)",
+                   version, record[@"buildVersion"]];
+    }
+    [info addObject:@{@"title": @"版本", @"value": version}];
+    [info addObject:@{@"title": @"Bundle ID",
+                      @"value": record[@"bundleIdentifier"] ?: @""}];
+    BOOL installed = [record[@"installed"] boolValue];
+    [info addObject:@{@"title": @"状态",
+                      @"value": installed
+                          ? ([record[@"isShared"] boolValue]
+                                 ? @"已安装 · 共享" : @"已安装 · 私有")
+                          : @"已卸载（记录保留）"}];
+    if ([record[@"firstSeen"] length] > 0) {
+        [info addObject:@{@"title": @"首次记录",
+                          @"value": [self shortDate:record[@"firstSeen"]]}];
+    }
+    if ([record[@"lastSeen"] length] > 0) {
+        [info addObject:@{@"title": @"最近确认",
+                          @"value": [self shortDate:record[@"lastSeen"]]}];
+    }
+
+    NSMutableArray *link = [NSMutableArray array];
+    [link addObject:@{@"title": @"安装链接",
+                      @"value": installURL.length > 0 ? installURL : @"未记录",
+                      @"multiline": @YES}];
+    [link addObject:@{@"title": @"链接来源",
+                      @"value": LCDesktopOriginLabel(record[@"origin"])}];
+    if (sourceURL.length > 0) {
+        [link addObject:@{@"title": @"源地址", @"value": sourceURL,
+                          @"multiline": @YES}];
+    }
+
+    NSMutableArray *actions = [NSMutableArray array];
+    if (self.app) {
+        [actions addObject:@{@"title": @"生成快捷指令",
+                             @"action": @"shortcut", @"icon": @"bolt.fill"}];
+    }
+    if (installURL.length > 0) {
+        [actions addObject:@{@"title": @"复制安装链接",
+                             @"action": @"copyInstall", @"icon": @"doc.on.doc"}];
+        NSString *scheme = [NSURL URLWithString:installURL].scheme.lowercaseString;
+        if ([scheme isEqualToString:@"http"] ||
+            [scheme isEqualToString:@"https"] ||
+            [scheme isEqualToString:@"itms-services"]) {
+            [actions addObject:@{@"title": @"打开安装链接（重新安装）",
+                                 @"action": @"openInstall",
+                                 @"icon": @"arrow.down.app"}];
+        }
+    }
+    [actions addObject:@{@"title": installURL.length > 0
+                             ? @"编辑安装链接" : @"补录安装链接",
+                         @"action": @"editInstall", @"icon": @"pencil"}];
+    if (LCDesktopLedger.sharedLedger.pending.count > 0) {
+        [actions addObject:@{@"title": @"从捕获记录选择链接",
+                             @"action": @"pickPending",
+                             @"icon": @"clock.arrow.circlepath"}];
+    }
+    if ([record[@"launchURL"] length] > 0) {
+        [actions addObject:@{@"title": @"复制启动 URL",
+                             @"action": @"copyLaunch", @"icon": @"link"}];
+    }
+    return @[info, link, actions];
+}
+
+- (NSString *)shortDate:(NSString *)isoString {
+    NSDate *date = LCDesktopDateFromISOString(isoString);
+    if (!date) return isoString ?: @"";
+    static NSDateFormatter *formatter = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        formatter = [NSDateFormatter new];
+        formatter.dateFormat = @"yyyy-MM-dd HH:mm";
+    });
+    return [formatter stringFromDate:date];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return (NSInteger)[self sections].count;
+}
+
+- (NSString *)tableView:(UITableView *)tableView
+    titleForHeaderInSection:(NSInteger)section {
+    return @[@"应用信息", @"安装台账", @"操作"][(NSUInteger)section];
+}
+
+- (NSInteger)tableView:(UITableView *)tableView
+    numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)[self sections][(NSUInteger)section].count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    NSDictionary *row = [self sections][(NSUInteger)indexPath.section]
+                                      [(NSUInteger)indexPath.row];
+    BOOL isAction = row[@"action"] != nil;
+    BOOL multiline = [row[@"multiline"] boolValue];
+    NSString *identifier = multiline ? @"detailMultiline"
+        : (isAction ? @"detailAction" : @"detailValue");
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:identifier];
+    if (!cell) {
+        cell = [[UITableViewCell alloc]
+            initWithStyle:multiline ? UITableViewCellStyleSubtitle
+                                    : UITableViewCellStyleValue1
+            reuseIdentifier:identifier];
+    }
+    cell.textLabel.text = row[@"title"];
+    cell.textLabel.font = [UIFont systemFontOfSize:16];
+    if (isAction) {
+        cell.detailTextLabel.text = nil;
+        cell.imageView.image = [UIImage systemImageNamed:row[@"icon"]];
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    } else if (multiline) {
+        cell.detailTextLabel.text = row[@"value"];
+        cell.detailTextLabel.numberOfLines = 0;
+        cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+        cell.imageView.image = nil;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    } else {
+        cell.detailTextLabel.text = row[@"value"];
+        cell.detailTextLabel.numberOfLines = 1;
+        cell.imageView.image = nil;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    }
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView
+    didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    NSDictionary *row = [self sections][(NSUInteger)indexPath.section]
+                                      [(NSUInteger)indexPath.row];
+    NSString *action = row[@"action"];
+    if (!action) return;
+    if ([action isEqualToString:@"shortcut"]) {
+        if (self.app && self.onGenerateShortcut) {
+            self.onGenerateShortcut(self.app);
+        }
+    } else if ([action isEqualToString:@"copyInstall"]) {
+        [self copyText:self.record[@"installURL"] label:@"安装链接"];
+    } else if ([action isEqualToString:@"copyLaunch"]) {
+        [self copyText:self.record[@"launchURL"] label:@"启动 URL"];
+    } else if ([action isEqualToString:@"openInstall"]) {
+        NSURL *url = [NSURL URLWithString:self.record[@"installURL"] ?: @""];
+        if (url) {
+            [UIApplication.sharedApplication openURL:url options:@{}
+                completionHandler:nil];
+        }
+    } else if ([action isEqualToString:@"editInstall"]) {
+        [self editInstallURL];
+    } else if ([action isEqualToString:@"pickPending"]) {
+        [self pickPendingURL];
+    }
+}
+
+- (void)copyText:(NSString *)text label:(NSString *)label {
+    if (text.length == 0) return;
+    UIPasteboard.generalPasteboard.string = text;
+    UIAlertController *toast = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:@"已复制%@", label]
+        message:nil preferredStyle:UIAlertControllerStyleAlert];
+    [self presentViewController:toast animated:YES completion:^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                      (int64_t)(0.8 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+                [toast dismissViewControllerAnimated:YES completion:nil];
+            });
+    }];
+}
+
+- (void)editInstallURL {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"安装链接"
+        message:@"粘贴这个 App 的 IPA 下载链接或 itms-services 链接，"
+                @"清空保存则删除记录。"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.text = self.record[@"installURL"];
+        field.placeholder = @"https://…/app.ipa";
+        field.keyboardType = UIKeyboardTypeURL;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"保存"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
+            typeof(self) self = weakSelf;
+            if (!self) return;
+            [LCDesktopLedger.sharedLedger
+                applyManualInstallURL:alert.textFields.firstObject.text
+                forRecord:self.record];
+            [self.tableView reloadData];
+        }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)pickPendingURL {
+    NSArray<NSMutableDictionary *> *pending =
+        LCDesktopLedger.sharedLedger.pending;
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:@"捕获到的下载链接"
+        message:@"选一条关联到这个 App（安装时在 LiveContainer 里"
+                @"观察到的下载地址）。"
+        preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    // Newest first.
+    for (NSDictionary *entry in pending.reverseObjectEnumerator) {
+        NSString *url = entry[@"url"] ?: @"";
+        NSString *title = [NSString stringWithFormat:@"%@  %@",
+            [self shortDate:entry[@"time"]], url];
+        [sheet addAction:[UIAlertAction actionWithTitle:title
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
+                typeof(self) self = weakSelf;
+                if (!self) return;
+                [LCDesktopLedger.sharedLedger
+                    associatePendingURLString:url forRecord:self.record];
+                [self.tableView reloadData];
+            }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.view;
+    sheet.popoverPresentationController.sourceRect = self.view.bounds;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+@end
+
 #pragma mark - UI
 
 @interface LCDesktopListViewController : UITableViewController
 @property (nonatomic, strong) NSArray<LCDesktopApp *> *apps;
 @property (nonatomic, strong) UIDocumentInteractionController *docController;
 @property (nonatomic) BOOL generatingShortcut;
+@end
+
+@interface LCDesktopListViewController ()
+- (void)generateShortcutForApp:(LCDesktopApp *)app;
+- (void)showAlert:(NSString *)message;
 @end
 
 @implementation LCDesktopListViewController
@@ -322,8 +1345,17 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"生成快捷指令";
+    self.title = @"桌面与台账";
     self.apps = LCDesktopScanApps();
+    // Ledger: upsert what is installed now, then backfill install links
+    // from the user's sources in the background (manual/captured links
+    // are never overwritten). Reload when backfill changed anything.
+    LCDesktopLedger *ledger = LCDesktopLedger.sharedLedger;
+    [ledger syncWithApps:self.apps];
+    __weak typeof(self) weakSelf = self;
+    [ledger refreshSourceMatchesWithCompletion:^(BOOL changed) {
+        if (changed) [weakSelf.tableView reloadData];
+    }];
     self.navigationController.navigationBar.prefersLargeTitles = YES;
     self.navigationItem.largeTitleDisplayMode =
         UINavigationItemLargeTitleDisplayModeAlways;
@@ -331,7 +1363,8 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
     self.tableView.separatorInset = UIEdgeInsetsMake(0, 68, 0, 0);
 
     UILabel *hint = [UILabel new];
-    hint.text = @"点选一个 App 生成快捷指令，加到桌面后直接打开。";
+    hint.text = @"点 App 查看安装台账（安装链接、来源）；"
+                @"左滑或长按可直接生成快捷指令，加到桌面后打开。";
     hint.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     hint.textColor = UIColor.secondaryLabelColor;
     hint.numberOfLines = 0;
@@ -347,6 +1380,43 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemClose
         target:self action:@selector(closeTapped)];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithImage:[UIImage systemImageNamed:@"square.and.arrow.up"]
+        style:UIBarButtonItemStylePlain
+        target:self action:@selector(exportLedgerTapped)];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self.tableView reloadData]; // reflect detail-page edits
+}
+
+// Share the ledger JSON (backup / move to a new phone). Import is not
+// wired up in v1; the format is versioned for it.
+- (void)exportLedgerTapped {
+    NSURL *fileURL = [LCDesktopLedger.sharedLedger exportFileURL];
+    if (!fileURL) {
+        [self showAlert:@"台账导出失败"];
+        return;
+    }
+    UIActivityViewController *share = [[UIActivityViewController alloc]
+        initWithActivityItems:@[fileURL] applicationActivities:nil];
+    share.popoverPresentationController.barButtonItem =
+        self.navigationItem.rightBarButtonItem;
+    [self presentViewController:share animated:YES completion:nil];
+}
+
+// Push the ledger detail page for an installed app or a kept record.
+- (void)openDetailForApp:(LCDesktopApp *)app
+                  record:(NSMutableDictionary *)record {
+    if (!record) return;
+    LCDesktopDetailViewController *detail =
+        [[LCDesktopDetailViewController alloc] initWithRecord:record app:app];
+    __weak typeof(self) weakSelf = self;
+    detail.onGenerateShortcut = ^(LCDesktopApp *target) {
+        [weakSelf generateShortcutForApp:target];
+    };
+    [self.navigationController pushViewController:detail animated:YES];
 }
 
 - (void)closeTapped {
@@ -508,10 +1578,20 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 1;
+    return LCDesktopLedger.sharedLedger.uninstalledRecords.count > 0 ? 2 : 1;
+}
+
+- (NSString *)tableView:(UITableView *)tableView
+    titleForHeaderInSection:(NSInteger)section {
+    if (section == 1) return @"已卸载（记录保留）";
+    return LCDesktopLedger.sharedLedger.uninstalledRecords.count > 0
+        ? @"已安装" : nil;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    if (section == 1) {
+        return (NSInteger)LCDesktopLedger.sharedLedger.uninstalledRecords.count;
+    }
     return (NSInteger)self.apps.count;
 }
 
@@ -522,43 +1602,57 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                       reuseIdentifier:@"app"];
     }
+    cell.textLabel.font = [UIFont systemFontOfSize:16];
+    cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    if (indexPath.section == 1) {
+        NSDictionary *record = LCDesktopLedger.sharedLedger
+            .uninstalledRecords[(NSUInteger)indexPath.row];
+        cell.textLabel.text = record[@"name"];
+        NSMutableArray<NSString *> *detail = [NSMutableArray array];
+        if ([record[@"version"] length] > 0) [detail addObject:record[@"version"]];
+        [detail addObject:[record[@"installURL"] length] > 0
+            ? @"已记录链接" : @"未记录链接"];
+        cell.detailTextLabel.text = [detail componentsJoinedByString:@" · "];
+        cell.imageView.image = [self roundedIcon:nil];
+        return cell;
+    }
     LCDesktopApp *app = self.apps[(NSUInteger)indexPath.row];
     cell.textLabel.text = app.name;
-    cell.textLabel.font = [UIFont systemFontOfSize:16];
     NSMutableArray<NSString *> *detail = [NSMutableArray array];
     if (app.containerName.length > 0) [detail addObject:app.containerName];
     [detail addObject:app.isShared ? @"共享" : @"私有"];
     if (app.isLocked) [detail addObject:@"已锁定"];
+    NSDictionary *record = [LCDesktopLedger.sharedLedger
+        recordForBundleName:app.bundleName];
+    [detail addObject:[record[@"installURL"] length] > 0
+        ? @"已记录链接" : @"未记录链接"];
     cell.detailTextLabel.text = [detail componentsJoinedByString:@" · "];
-    cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
     cell.imageView.image = [self roundedIcon:app.icon];
-    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     return cell;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section == 1) {
+        NSMutableDictionary *record = LCDesktopLedger.sharedLedger
+            .uninstalledRecords[(NSUInteger)indexPath.row];
+        [self openDetailForApp:nil record:record];
+        return;
+    }
     LCDesktopApp *app = self.apps[(NSUInteger)indexPath.row];
-    UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:@"生成快捷指令"
-        message:[NSString stringWithFormat:@"为「%@」生成快捷指令？", app.name]
-        preferredStyle:UIAlertControllerStyleAlert];
-    __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"生成"
-        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            [weakSelf generateShortcutForApp:app];
-        }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
-        style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+    NSMutableDictionary *record = [LCDesktopLedger.sharedLedger
+        recordForBundleName:app.bundleName];
+    [self openDetailForApp:app record:record];
 }
 
-// Trailing swipe and long-press both offer the per-app shortcut route.
+// Trailing swipe and long-press keep the direct shortcut route.
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
     trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 1) return nil;
     LCDesktopApp *app = self.apps[(NSUInteger)indexPath.row];
     __weak typeof(self) weakSelf = self;
-    UIContextualAction *action = [UIContextualAction
+    UIContextualAction *shortcut = [UIContextualAction
         contextualActionWithStyle:UIContextualActionStyleNormal
         title:@"快捷指令"
         handler:^(UIContextualAction *act, UIView *view,
@@ -566,25 +1660,57 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
             done(YES);
             [weakSelf generateShortcutForApp:app];
         }];
-    action.backgroundColor = UIColor.systemIndigoColor;
-    action.image = [UIImage systemImageNamed:@"bolt.fill"];
-    return [UISwipeActionsConfiguration configurationWithActions:@[action]];
+    shortcut.backgroundColor = UIColor.systemIndigoColor;
+    shortcut.image = [UIImage systemImageNamed:@"bolt.fill"];
+    UIContextualAction *ledger = [UIContextualAction
+        contextualActionWithStyle:UIContextualActionStyleNormal
+        title:@"台账"
+        handler:^(UIContextualAction *act, UIView *view,
+                  void (^done)(BOOL)) {
+            done(YES);
+            NSMutableDictionary *record = [LCDesktopLedger.sharedLedger
+                recordForBundleName:app.bundleName];
+            [weakSelf openDetailForApp:app record:record];
+        }];
+    ledger.backgroundColor = UIColor.systemTealColor;
+    ledger.image = [UIImage systemImageNamed:@"list.bullet.rectangle"];
+    return [UISwipeActionsConfiguration
+        configurationWithActions:@[shortcut, ledger]];
 }
 
 - (UIContextMenuConfiguration *)tableView:(UITableView *)tableView
     contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath
     point:(CGPoint)point {
+    if (indexPath.section == 1) return nil;
     LCDesktopApp *app = self.apps[(NSUInteger)indexPath.row];
     __weak typeof(self) weakSelf = self;
     return [UIContextMenuConfiguration configurationWithIdentifier:nil
         previewProvider:nil
         actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggested) {
-            UIAction *make = [UIAction actionWithTitle:@"生成快捷指令"
+            NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
+            [items addObject:[UIAction actionWithTitle:@"查看台账"
+                image:[UIImage systemImageNamed:@"list.bullet.rectangle"]
+                identifier:nil handler:^(UIAction *act) {
+                    NSMutableDictionary *record = [LCDesktopLedger.sharedLedger
+                        recordForBundleName:app.bundleName];
+                    [weakSelf openDetailForApp:app record:record];
+                }]];
+            [items addObject:[UIAction actionWithTitle:@"生成快捷指令"
                 image:[UIImage systemImageNamed:@"bolt.fill"]
                 identifier:nil handler:^(UIAction *act) {
                     [weakSelf generateShortcutForApp:app];
-                }];
-            return [UIMenu menuWithTitle:app.name children:@[make]];
+                }]];
+            NSDictionary *record = [LCDesktopLedger.sharedLedger
+                recordForBundleName:app.bundleName];
+            NSString *installURL = record[@"installURL"];
+            if (installURL.length > 0) {
+                [items addObject:[UIAction actionWithTitle:@"复制安装链接"
+                    image:[UIImage systemImageNamed:@"doc.on.doc"]
+                    identifier:nil handler:^(UIAction *act) {
+                        UIPasteboard.generalPasteboard.string = installURL;
+                    }]];
+            }
+            return [UIMenu menuWithTitle:app.name children:items];
         }];
 }
 
@@ -826,6 +1952,9 @@ static BOOL LCDesktopSuppressTap = NO;
 __attribute__((constructor))
 static void LCDesktopModuleInit(void) {
     if (!LCDesktopIsHostProcess()) return; // guest app: no-op
+    // Observe install downloads from the start so manual-link installs
+    // are captured even before the list is first opened.
+    LCDesktopInstallCaptureHooks();
     [[NSNotificationCenter defaultCenter]
         addObserverForName:UIApplicationDidFinishLaunchingNotification
         object:nil queue:NSOperationQueue.mainQueue
