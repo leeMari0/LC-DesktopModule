@@ -1514,10 +1514,34 @@ static void LCDesktopCaptureIPAFileURL(NSURL *url) {
 }
 @end
 
+// YES only if cls (or its metaclass, for class methods) defines sel
+// itself. class_getInstanceMethod also finds inherited methods, and
+// exchanging an inherited Method would rewrite the superclass --
+// polluting every sibling subclass, whose instances then run our hook
+// and call the lcd_ selector they do not implement (the exact crash
+// the old motionEnded shake hook caused via UIResponder). Capture is
+// best-effort: if a future OS moves a method up the hierarchy, skip
+// the hook and lose capture rather than risk a crash.
+static BOOL LCDesktopClassOwnsMethod(Class cls, BOOL isClassMethod, SEL sel) {
+    Class target = isClassMethod ? object_getClass(cls) : cls;
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(target, &count);
+    BOOL owns = NO;
+    for (unsigned int i = 0; i < count; i++) {
+        if (method_getName(methods[i]) == sel) { owns = YES; break; }
+    }
+    free(methods);
+    return owns;
+}
+
 static void LCDesktopSwizzleMethod(Class cls, BOOL isClassMethod,
                                    NSString *name) {
     SEL original = NSSelectorFromString(name);
     SEL swizzled = NSSelectorFromString([@"lcd_" stringByAppendingString:name]);
+    if (!LCDesktopClassOwnsMethod(cls, isClassMethod, original) ||
+        !LCDesktopClassOwnsMethod(cls, isClassMethod, swizzled)) {
+        return;
+    }
     Method originalMethod = isClassMethod
         ? class_getClassMethod(cls, original)
         : class_getInstanceMethod(cls, original);
@@ -1573,16 +1597,7 @@ static void LCDesktopInstallCaptureHooks(void) {
             @"downloadTaskWithRequest:completionHandler:",
         ];
         for (NSString *name in names) {
-            SEL original = NSSelectorFromString(name);
-            SEL swizzled = NSSelectorFromString(
-                [@"lcd_" stringByAppendingString:name]);
-            Method originalMethod =
-                class_getInstanceMethod(NSURLSession.class, original);
-            Method swizzledMethod =
-                class_getInstanceMethod(NSURLSession.class, swizzled);
-            if (originalMethod && swizzledMethod) {
-                method_exchangeImplementations(originalMethod, swizzledMethod);
-            }
+            LCDesktopSwizzleMethod(NSURLSession.class, NO, name);
         }
         LCDesktopInstallLocalFileCaptureHooks();
     });
@@ -2546,6 +2561,7 @@ static BOOL LCDesktopGuestAppInFront(void) {
 }
 
 static NSTimer *LCDesktopVisibilityTimer = nil;
+static void LCDesktopUpdateShakeDetection(void);
 
 // Reattach the overlay to a live foreground scene if its scene went
 // away (guest scene churn can disconnect the scene it was created
@@ -2579,6 +2595,7 @@ static void LCDesktopUpdateOverlayVisibility(void) {
     if (LCDesktopOverlayWindow.hidden != hide) {
         LCDesktopOverlayWindow.hidden = hide;
     }
+    LCDesktopUpdateShakeDetection();
 }
 
 static UIView *LCDesktopCapsuleView = nil;
@@ -2586,72 +2603,150 @@ static BOOL LCDesktopSuppressTap = NO;
 
 // Shake to restore: while the button is manually hidden the list
 // cannot be opened, so shaking the phone in the LiveContainer UI is
-// the way back without restarting. Only acts while manually off and
-// no guest app is in front, so a guest app's own shake handling is
-// never interfered with (in-process guest sets lcGuestAppId, windowed
-// guest covers the window -- both make LCDesktopGuestAppInFront true).
-static void LCDesktopHandleShake(UIEventSubtype motion) {
-    if (motion != UIEventSubtypeMotionShake) return;
+// the way back without restarting.
+//
+// This used to swizzle motionEnded:withEvent: on UIWindow and
+// UIViewController. That crashed on device:
+//   -[UIViewControllerWrapperView lcDesktop_motionEnded:withEvent:]:
+//   unrecognized selector
+// Root cause: neither class owns motionEnded -- it is UIResponder's.
+// The hook added motionEnded to each class and pointed the hook
+// selector at UIResponder's implementation, but UIResponder's default
+// motionEnded forwards to the next responder using _cmd, which was
+// the hook selector, so the next responder (a plain UIView subclass
+// with no hook) received a selector it does not implement. Any
+// responder-chain method has this trap; do not swizzle them.
+//
+// Instead, detect the shake with the accelerometer. CoreMotion is
+// loaded dynamically (dlopen + NSClassFromString + objc_msgSend) so
+// the build command needs no extra -framework. Detection only runs
+// while the button is manually off, the app is active, and no guest
+// app is in front; it stops as soon as any of those changes (the
+// 0.5s visibility poll and lifecycle notifications re-evaluate), so
+// a guest app's own shake handling and battery are untouched.
+typedef struct {
+    double x, y, z;
+} LCDesktopAcceleration;
+
+static id LCDesktopMotionManager = nil;
+static BOOL LCDesktopShakeDetectionRunning = NO;
+static LCDesktopAcceleration LCDesktopLastAcceleration;
+static BOOL LCDesktopHasLastAcceleration = NO;
+static NSTimeInterval LCDesktopShakeWindowStart = 0;
+static NSTimeInterval LCDesktopLastShakePeak = 0;
+static NSInteger LCDesktopShakePeakCount = 0;
+static NSTimeInterval LCDesktopLastShakeRestore = 0;
+
+static id LCDesktopSharedMotionManager(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dlopen("/System/Library/Frameworks/CoreMotion.framework/CoreMotion",
+               RTLD_LAZY);
+        Class cls = NSClassFromString(@"CMMotionManager");
+        if (cls) LCDesktopMotionManager = [[cls alloc] init];
+    });
+    return LCDesktopMotionManager;
+}
+
+static void LCDesktopStopShakeDetection(void) {
+    if (!LCDesktopShakeDetectionRunning) return;
+    LCDesktopShakeDetectionRunning = NO;
+    LCDesktopHasLastAcceleration = NO;
+    LCDesktopShakePeakCount = 0;
+    id manager = LCDesktopMotionManager;
+    SEL sel = NSSelectorFromString(@"stopAccelerometerUpdates");
+    if (manager && [manager respondsToSelector:sel]) {
+        ((void (*)(id, SEL))[manager methodForSelector:sel])(manager, sel);
+    }
+}
+
+static void LCDesktopHandleShakeSample(LCDesktopAcceleration accel) {
     if (LCDesktopFloatingButtonEnabled()) return;
     if (UIApplication.sharedApplication.applicationState !=
         UIApplicationStateActive) return;
     if (LCDesktopGuestAppInFront()) return;
-    static NSTimeInterval lastRestore = 0;
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-    if (now - lastRestore < 1.0) return; // VC + window may both fire
-    lastRestore = now;
+    if (now - LCDesktopLastShakeRestore < 1.5) return; // cooldown
+    if (!LCDesktopHasLastAcceleration) {
+        LCDesktopLastAcceleration = accel;
+        LCDesktopHasLastAcceleration = YES;
+        return;
+    }
+    // High-pass: change since the previous sample, gravity removed.
+    // A real shake reverses direction hard, giving repeated large
+    // deltas; walking/handling stays well under the threshold.
+    double dx = accel.x - LCDesktopLastAcceleration.x;
+    double dy = accel.y - LCDesktopLastAcceleration.y;
+    double dz = accel.z - LCDesktopLastAcceleration.z;
+    LCDesktopLastAcceleration = accel;
+    double delta = sqrt(dx * dx + dy * dy + dz * dz);
+    if (delta < 1.3) return;
+    if (now - LCDesktopLastShakePeak < 0.08) return; // same peak
+    if (now - LCDesktopShakeWindowStart > 0.8) {
+        LCDesktopShakeWindowStart = now;
+        LCDesktopShakePeakCount = 0;
+    }
+    LCDesktopLastShakePeak = now;
+    LCDesktopShakePeakCount++;
+    if (LCDesktopShakePeakCount < 2) return;
+    LCDesktopShakePeakCount = 0;
+    LCDesktopLastShakeRestore = now;
+    LCDesktopStopShakeDetection();
     LCDesktopSetFloatingButtonEnabled(YES, NO);
     UINotificationFeedbackGenerator *feedback =
         [UINotificationFeedbackGenerator new];
     [feedback notificationOccurred:UINotificationFeedbackTypeSuccess];
 }
 
-@interface UIWindow (LCDesktopShake)
-- (void)lcDesktop_motionEnded:(UIEventSubtype)motion
-                    withEvent:(UIEvent *)event;
-@end
-
-@implementation UIWindow (LCDesktopShake)
-- (void)lcDesktop_motionEnded:(UIEventSubtype)motion
-                    withEvent:(UIEvent *)event {
-    LCDesktopHandleShake(motion);
-    [self lcDesktop_motionEnded:motion withEvent:event]; // original
+static void LCDesktopStartShakeDetection(void) {
+    if (LCDesktopShakeDetectionRunning) return;
+    id manager = LCDesktopSharedMotionManager();
+    if (!manager) return;
+    SEL availableSel = NSSelectorFromString(@"isAccelerometerAvailable");
+    if (![manager respondsToSelector:availableSel] ||
+        !((BOOL (*)(id, SEL))[manager methodForSelector:availableSel])(
+            manager, availableSel)) {
+        return;
+    }
+    SEL intervalSel = NSSelectorFromString(@"setAccelerometerUpdateInterval:");
+    if ([manager respondsToSelector:intervalSel]) {
+        ((void (*)(id, SEL, double))[manager methodForSelector:intervalSel])(
+            manager, intervalSel, 0.05);
+    }
+    SEL startSel = NSSelectorFromString(
+        @"startAccelerometerUpdatesToQueue:withHandler:");
+    if (![manager respondsToSelector:startSel]) return;
+    LCDesktopShakeDetectionRunning = YES;
+    LCDesktopHasLastAcceleration = NO;
+    LCDesktopShakePeakCount = 0;
+    void (^handler)(id, NSError *) = ^(id data, NSError *error) {
+        if (!data || error) return;
+        // CMAccelerometerData.acceleration via KVC: NSValue wrapping
+        // the {x,y,z} struct, no CoreMotion headers/link needed.
+        NSValue *value = [data valueForKey:@"acceleration"];
+        if (![value isKindOfClass:NSValue.class]) return;
+        LCDesktopAcceleration accel = {0, 0, 0};
+        [value getValue:&accel];
+        LCDesktopHandleShakeSample(accel);
+    };
+    ((void (*)(id, SEL, NSOperationQueue *, id))
+        [manager methodForSelector:startSel])(
+            manager, startSel, NSOperationQueue.mainQueue, handler);
 }
-@end
 
-@interface UIViewController (LCDesktopShake)
-- (void)lcDesktop_motionEnded:(UIEventSubtype)motion
-                    withEvent:(UIEvent *)event;
-@end
-
-@implementation UIViewController (LCDesktopShake)
-- (void)lcDesktop_motionEnded:(UIEventSubtype)motion
-                    withEvent:(UIEvent *)event {
-    LCDesktopHandleShake(motion);
-    [self lcDesktop_motionEnded:motion withEvent:event]; // original
-}
-@end
-
-// Safe swizzle that does not touch the inherited UIResponder method:
-// add the hook as the class's own motionEnded, point the hook
-// selector at the original implementation.
-static void LCDesktopInstallShakeHooks(void) {
-    SEL originalSel = @selector(motionEnded:withEvent:);
-    SEL hookSel = @selector(lcDesktop_motionEnded:withEvent:);
-    for (Class cls in @[UIWindow.class, UIViewController.class]) {
-        Method original = class_getInstanceMethod(cls, originalSel);
-        Method hook = class_getInstanceMethod(cls, hookSel);
-        if (!original || !hook) continue;
-        BOOL added = class_addMethod(cls, originalSel,
-            method_getImplementation(hook),
-            method_getTypeEncoding(hook));
-        if (added) {
-            class_replaceMethod(cls, hookSel,
-                method_getImplementation(original),
-                method_getTypeEncoding(original));
-        } else {
-            method_exchangeImplementations(original, hook);
-        }
+// Start/stop accelerometer shake detection to match current state.
+// Called from the visibility poll, lifecycle notifications, and the
+// manual switch, so entering a guest app or restoring the button
+// stops detection within one poll tick at the latest.
+static void LCDesktopUpdateShakeDetection(void) {
+    BOOL shouldRun = !LCDesktopFloatingButtonEnabled() &&
+        UIApplication.sharedApplication.applicationState ==
+            UIApplicationStateActive &&
+        !LCDesktopGuestAppInFront();
+    if (shouldRun) {
+        LCDesktopStartShakeDetection();
+    } else {
+        LCDesktopStopShakeDetection();
     }
 }
 
@@ -2663,7 +2758,6 @@ static void LCDesktopInstallShakeHooks(void) {
 static void LCDesktopEnsureVisibilityMachinery(void) {
     static dispatch_once_t observersOnce;
     dispatch_once(&observersOnce, ^{
-        LCDesktopInstallShakeHooks();
         NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
         for (NSNotificationName name in @[
                  UIApplicationDidBecomeActiveNotification,
@@ -2673,6 +2767,7 @@ static void LCDesktopEnsureVisibilityMachinery(void) {
                 queue:NSOperationQueue.mainQueue
                 usingBlock:^(NSNotification *note) {
                     LCDesktopUpdateOverlayVisibility();
+                    LCDesktopUpdateShakeDetection();
                 }];
         }
     });
