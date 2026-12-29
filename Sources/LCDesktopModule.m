@@ -78,18 +78,42 @@ static BOOL LCDesktopIsHostProcess(void) {
 @property (nonatomic) BOOL isLocked;
 @property (nonatomic, strong, nullable) UIImage *icon;
 - (NSString *)launchURLString;
+- (NSString *)fastLaunchURLString;
 - (NSDictionary *)registryEntry;
 @end
+
+static NSString *LCDesktopPercentEncode(NSString *value) {
+    static NSCharacterSet *allowed = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableCharacterSet *set =
+            [NSMutableCharacterSet alphanumericCharacterSet];
+        [set addCharactersInString:@"-._~"];
+        allowed = [set copy];
+    });
+    return [value stringByAddingPercentEncodingWithAllowedCharacters:allowed]
+        ?: @"";
+}
 
 @implementation LCDesktopApp
 - (NSString *)launchURLString {
     NSString *url = [NSString stringWithFormat:
-        @"livecontainer://livecontainer-launch?bundle-name=%@", self.bundleName];
+        @"livecontainer://livecontainer-launch?bundle-name=%@",
+        LCDesktopPercentEncode(self.bundleName ?: @"")];
     if (self.containerFolderName.length > 0) {
         url = [url stringByAppendingFormat:@"&container-folder-name=%@",
-               self.containerFolderName];
+               LCDesktopPercentEncode(self.containerFolderName)];
     }
     return url;
+}
+// Fast-launch URL: route through the generic "LC启动器" shortcut, whose
+// Launch App (App Intent) action starts the guest without the Web Clip
+// Safari hop. The whole launch URL rides in the text input.
+- (NSString *)fastLaunchURLString {
+    return [NSString stringWithFormat:
+        @"shortcuts://run-shortcut?name=%@&input=text&text=%@",
+        LCDesktopPercentEncode(@"LC启动器"),
+        LCDesktopPercentEncode([self launchURLString])];
 }
 - (NSDictionary *)registryEntry {
     NSMutableDictionary *entry = [@{
@@ -238,7 +262,35 @@ static void LCDesktopWriteRegistry(NSArray<LCDesktopApp *> *apps) {
 
 #pragma mark - Profile building
 
-static NSDictionary *LCDesktopBuildProfile(NSArray<LCDesktopApp *> *selected) {
+// Web Clip icons render at 180x180 on modern iPhones; shipping the raw
+// (often 1024px) icon bloats the profile and slows install. Center-crop
+// to a 180x180 PNG.
+static NSData *LCDesktopIconPNG180(UIImage *icon) {
+    if (!icon) return nil;
+    CGSize target = CGSizeMake(180, 180);
+    UIGraphicsImageRendererFormat *format =
+        [UIGraphicsImageRendererFormat defaultFormat];
+    format.scale = 1;
+    format.opaque = YES;
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc] initWithSize:target format:format];
+    UIImage *resized = [renderer
+        imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+            CGSize src = icon.size;
+            if (src.width <= 0 || src.height <= 0) return;
+            CGFloat scale = MAX(target.width / src.width,
+                                target.height / src.height);
+            CGSize draw = CGSizeMake(src.width * scale, src.height * scale);
+            CGRect rect = CGRectMake((target.width - draw.width) / 2,
+                                     (target.height - draw.height) / 2,
+                                     draw.width, draw.height);
+            [icon drawInRect:rect];
+        }];
+    return UIImagePNGRepresentation(resized);
+}
+
+static NSDictionary *LCDesktopBuildProfile(NSArray<LCDesktopApp *> *selected,
+                                           BOOL fastLaunch) {
     NSMutableArray *payloads = [NSMutableArray array];
     NSMutableArray<NSString *> *names = [NSMutableArray array];
     for (LCDesktopApp *app in selected) {
@@ -261,10 +313,11 @@ static NSDictionary *LCDesktopBuildProfile(NSArray<LCDesktopApp *> *selected) {
             @"PayloadType": @"com.apple.webClip.managed",
             @"PayloadUUID": NSUUID.UUID.UUIDString,
             @"PayloadVersion": @1,
-            @"Precomposed": @NO,
-            @"URL": [app launchURLString],
+            @"Precomposed": @YES,
+            @"URL": fastLaunch ? [app fastLaunchURLString]
+                               : [app launchURLString],
         } mutableCopy];
-        NSData *png = app.icon ? UIImagePNGRepresentation(app.icon) : nil;
+        NSData *png = LCDesktopIconPNG180(app.icon);
         if (png) payload[@"Icon"] = png;
         [payloads addObject:payload];
     }
@@ -291,6 +344,7 @@ static NSDictionary *LCDesktopBuildProfile(NSArray<LCDesktopApp *> *selected) {
 @property (nonatomic, strong) NSMutableSet<NSNumber *> *selectedRows;
 @property (nonatomic, strong) UIBarButtonItem *selectAllItem;
 @property (nonatomic, strong) UIBarButtonItem *generateItem;
+@property (nonatomic) BOOL fastLaunch;
 @end
 
 @implementation LCDesktopListViewController
@@ -302,6 +356,10 @@ static NSDictionary *LCDesktopBuildProfile(NSArray<LCDesktopApp *> *selected) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"添加到桌面";
+    // Fast launch defaults ON; remember the user's choice.
+    id savedFast = [NSUserDefaults.standardUserDefaults
+        objectForKey:@"LCDesktopFastLaunch"];
+    self.fastLaunch = savedFast ? [savedFast boolValue] : YES;
     self.apps = LCDesktopScanApps();
     LCDesktopWriteRegistry(self.apps);
     self.selectedRows = [NSMutableSet set];
@@ -391,7 +449,7 @@ static NSDictionary *LCDesktopBuildProfile(NSArray<LCDesktopApp *> *selected) {
         [self showAlert:@"先选择至少一个 App"];
         return;
     }
-    NSDictionary *profile = LCDesktopBuildProfile(selected);
+    NSDictionary *profile = LCDesktopBuildProfile(selected, self.fastLaunch);
     NSError *error = nil;
     NSData *data = [NSPropertyListSerialization dataWithPropertyList:profile
         format:NSPropertyListXMLFormat_v1_0 options:0 error:&error];
@@ -448,12 +506,52 @@ static NSDictionary *LCDesktopBuildProfile(NSArray<LCDesktopApp *> *selected) {
     }];
 }
 
+- (void)fastLaunchSwitchChanged:(UISwitch *)sender {
+    self.fastLaunch = sender.isOn;
+    [NSUserDefaults.standardUserDefaults setBool:sender.isOn
+                                          forKey:@"LCDesktopFastLaunch"];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return 2;
+}
+
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return (NSInteger)self.apps.count;
+    return section == 0 ? 1 : (NSInteger)self.apps.count;
+}
+
+- (NSString *)tableView:(UITableView *)tableView
+    titleForFooterInSection:(NSInteger)section {
+    if (section == 0) {
+        return @"快速启动经「LC启动器」快捷指令直接启动 App，不绕 Safari；"
+               @"需先导入该快捷指令。关闭则图标直连 LiveContainer。";
+    }
+    return nil;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView
          cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 0) {
+        UITableViewCell *cell =
+            [tableView dequeueReusableCellWithIdentifier:@"fastLaunch"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc]
+                initWithStyle:UITableViewCellStyleSubtitle
+              reuseIdentifier:@"fastLaunch"];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            UISwitch *toggle = [UISwitch new];
+            [toggle addTarget:self
+                       action:@selector(fastLaunchSwitchChanged:)
+             forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = toggle;
+        }
+        cell.textLabel.text = @"快速启动";
+        cell.textLabel.font = [UIFont systemFontOfSize:16];
+        cell.detailTextLabel.text = @"经「LC启动器」快捷指令打开";
+        cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+        ((UISwitch *)cell.accessoryView).on = self.fastLaunch;
+        return cell;
+    }
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"app"];
     if (!cell) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
@@ -477,6 +575,7 @@ static NSDictionary *LCDesktopBuildProfile(NSArray<LCDesktopApp *> *selected) {
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section == 0) return;
     NSNumber *row = @(indexPath.row);
     if ([self.selectedRows containsObject:row]) {
         [self.selectedRows removeObject:row];
