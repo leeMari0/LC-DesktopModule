@@ -511,6 +511,61 @@ static UIViewController *LCDesktopTopViewController(void) {
     return top;
 }
 
+// Guest-running detection for hiding the floating button. Two signals,
+// either one hides (prefer hiding over showing inside a guest app):
+// 1. Host guard flips: in-process guest launch overwrites mainBundle and
+//    sets lcGuestAppId, so LCDesktopIsHostProcess() turns false.
+// 2. Multitask guest: the guest runs in a LiveProcess extension while this
+//    host process stays alive, so the guard stays true -- but the guest UI
+//    is hosted by an AppSceneViewController (DecoratedAppSceneViewController
+//    in windowed mode) inside our own window hierarchy. If one is visible
+//    on screen, a guest app is in front. When the guest is docked/closed
+//    and the LC UI is back, no visible AppScene VC remains and the button
+//    reappears.
+static BOOL LCDesktopVCIsVisibleGuestScene(UIViewController *vc) {
+    if (!vc) return NO;
+    NSString *className = NSStringFromClass(vc.class);
+    if ([className containsString:@"AppSceneViewController"] &&
+        vc.view.window && !vc.view.hidden && vc.view.alpha > 0.01) {
+        CGRect inWindow = [vc.view convertRect:vc.view.bounds toView:nil];
+        if (CGRectIntersectsRect(inWindow, vc.view.window.bounds)) {
+            return YES;
+        }
+    }
+    if (LCDesktopVCIsVisibleGuestScene(vc.presentedViewController)) return YES;
+    for (UIViewController *child in vc.childViewControllers) {
+        if (LCDesktopVCIsVisibleGuestScene(child)) return YES;
+    }
+    return NO;
+}
+
+static BOOL LCDesktopGuestAppInFront(void) {
+    if (!LCDesktopIsHostProcess()) return YES;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class] ||
+            scene.activationState != UISceneActivationStateForegroundActive) {
+            continue;
+        }
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            if (window == LCDesktopOverlayWindow || window.hidden) continue;
+            if (LCDesktopVCIsVisibleGuestScene(window.rootViewController)) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+static NSTimer *LCDesktopVisibilityTimer = nil;
+
+static void LCDesktopUpdateOverlayVisibility(void) {
+    if (!LCDesktopOverlayWindow) return;
+    BOOL hide = LCDesktopGuestAppInFront();
+    if (LCDesktopOverlayWindow.hidden != hide) {
+        LCDesktopOverlayWindow.hidden = hide;
+    }
+}
+
 @interface LCDesktopEntry : NSObject
 + (void)install;
 @end
@@ -599,6 +654,18 @@ static BOOL LCDesktopSuppressTap = NO;
         [root.view addSubview:button];
         LCDesktopOverlayWindow.rootViewController = root;
         LCDesktopOverlayWindow.hidden = NO;
+        // Poll for guest-app-in-front and hide/show accordingly. Cheap:
+        // two runtime probes plus a bounded VC walk, twice a second.
+        LCDesktopUpdateOverlayVisibility();
+        if (!LCDesktopVisibilityTimer) {
+            LCDesktopVisibilityTimer = [NSTimer
+                scheduledTimerWithTimeInterval:0.5 repeats:YES
+                block:^(NSTimer *timer) {
+                    LCDesktopUpdateOverlayVisibility();
+                }];
+            [NSRunLoop.mainRunLoop addTimer:LCDesktopVisibilityTimer
+                                    forMode:NSRunLoopCommonModes];
+        }
     });
 }
 
