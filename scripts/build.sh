@@ -21,6 +21,7 @@ xcrun clang \
   -O2 -Wall -Wextra \
   -framework Foundation \
   -framework UIKit \
+  -framework QuartzCore \
   -framework SafariServices \
   -Wl,-needed_framework,Security \
   -Wl,-adhoc_codesign \
