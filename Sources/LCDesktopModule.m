@@ -287,9 +287,15 @@ static NSDictionary *LCDesktopBuildProfile(NSArray<LCDesktopApp *> *selected) {
 @interface LCDesktopListViewController : UITableViewController
 @property (nonatomic, strong) NSArray<LCDesktopApp *> *apps;
 @property (nonatomic, strong) NSMutableSet<NSNumber *> *selectedRows;
+@property (nonatomic, strong) UIBarButtonItem *selectAllItem;
+@property (nonatomic, strong) UIBarButtonItem *generateItem;
 @end
 
 @implementation LCDesktopListViewController
+
+- (instancetype)init {
+    return [super initWithStyle:UITableViewStyleInsetGrouped];
+}
 
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -297,20 +303,55 @@ static NSDictionary *LCDesktopBuildProfile(NSArray<LCDesktopApp *> *selected) {
     self.apps = LCDesktopScanApps();
     LCDesktopWriteRegistry(self.apps);
     self.selectedRows = [NSMutableSet set];
+    self.navigationController.navigationBar.prefersLargeTitles = YES;
+    self.navigationItem.largeTitleDisplayMode =
+        UINavigationItemLargeTitleDisplayModeAlways;
+    self.tableView.rowHeight = 56;
+    self.tableView.separatorInset = UIEdgeInsetsMake(0, 68, 0, 0);
+
+    // Hint: one profile carries every selected icon, so batch-selecting
+    // avoids installing a profile per app.
+    UILabel *hint = [UILabel new];
+    hint.text = @"一次勾选多个 App，只需安装一个描述文件，图标会一起出现在桌面。";
+    hint.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    hint.textColor = UIColor.secondaryLabelColor;
+    hint.numberOfLines = 0;
+    CGFloat width = self.tableView.bounds.size.width;
+    if (width <= 0) width = UIScreen.mainScreen.bounds.size.width;
+    CGSize fit = [hint sizeThatFits:CGSizeMake(width - 64, CGFLOAT_MAX)];
+    hint.frame = CGRectMake(32, 12, width - 64, fit.height);
+    UIView *header = [[UIView alloc]
+        initWithFrame:CGRectMake(0, 0, width, fit.height + 20)];
+    [header addSubview:hint];
+    self.tableView.tableHeaderView = header;
+
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemClose
         target:self action:@selector(closeTapped)];
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+    self.selectAllItem = [[UIBarButtonItem alloc]
         initWithTitle:@"全选" style:UIBarButtonItemStylePlain
         target:self action:@selector(selectAllTapped)];
+    self.navigationItem.rightBarButtonItem = self.selectAllItem;
+    self.generateItem = [[UIBarButtonItem alloc] initWithTitle:@"生成桌面图标"
+        style:UIBarButtonItemStyleDone target:self action:@selector(generateTapped)];
     self.toolbarItems = @[
         [[UIBarButtonItem alloc] initWithTitle:@"导出清单"
             style:UIBarButtonItemStylePlain target:self action:@selector(exportTapped)],
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace
             target:nil action:nil],
-        [[UIBarButtonItem alloc] initWithTitle:@"生成桌面图标"
-            style:UIBarButtonItemStyleDone target:self action:@selector(generateTapped)],
+        self.generateItem,
     ];
+    [self updateSelectionUI];
+}
+
+- (void)updateSelectionUI {
+    NSUInteger count = self.selectedRows.count;
+    self.generateItem.title = count > 0
+        ? [NSString stringWithFormat:@"生成桌面图标（%lu）", (unsigned long)count]
+        : @"生成桌面图标";
+    self.generateItem.enabled = count > 0;
+    BOOL allSelected = self.apps.count > 0 && count == self.apps.count;
+    self.selectAllItem.title = allSelected ? @"取消全选" : @"全选";
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -331,6 +372,7 @@ static NSDictionary *LCDesktopBuildProfile(NSArray<LCDesktopApp *> *selected) {
         }
     }
     [self.tableView reloadData];
+    [self updateSelectionUI];
 }
 
 - (NSArray<LCDesktopApp *> *)selectedApps {
@@ -387,6 +429,23 @@ static NSDictionary *LCDesktopBuildProfile(NSArray<LCDesktopApp *> *selected) {
 
 #pragma mark UITableView
 
+// 40pt icon with app-icon-style continuous corners.
+- (UIImage *)roundedIcon:(UIImage *)icon {
+    CGSize size = CGSizeMake(40, 40);
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc] initWithSize:size];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        CGRect rect = CGRectMake(0, 0, size.width, size.height);
+        [[UIBezierPath bezierPathWithRoundedRect:rect cornerRadius:10] addClip];
+        if (icon) {
+            [icon drawInRect:rect];
+        } else {
+            [UIColor.tertiarySystemFillColor setFill];
+            UIRectFill(rect);
+        }
+    }];
+}
+
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     return (NSInteger)self.apps.count;
 }
@@ -400,12 +459,15 @@ static NSDictionary *LCDesktopBuildProfile(NSArray<LCDesktopApp *> *selected) {
     }
     LCDesktopApp *app = self.apps[(NSUInteger)indexPath.row];
     cell.textLabel.text = app.name;
+    cell.textLabel.font = [UIFont systemFontOfSize:16];
     NSMutableArray<NSString *> *detail = [NSMutableArray array];
     if (app.containerName.length > 0) [detail addObject:app.containerName];
     [detail addObject:app.isShared ? @"共享" : @"私有"];
     if (app.isLocked) [detail addObject:@"已锁定"];
     cell.detailTextLabel.text = [detail componentsJoinedByString:@" · "];
-    cell.imageView.image = app.icon;
+    cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+    cell.imageView.image = [self roundedIcon:app.icon];
+    cell.tintColor = UIColor.systemBlueColor;
     cell.accessoryType = [self.selectedRows containsObject:@(indexPath.row)]
         ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
     return cell;
@@ -421,6 +483,7 @@ static NSDictionary *LCDesktopBuildProfile(NSArray<LCDesktopApp *> *selected) {
     }
     [tableView reloadRowsAtIndexPaths:@[indexPath]
                      withRowAnimation:UITableViewRowAnimationNone];
+    [self updateSelectionUI];
 }
 
 @end
@@ -450,6 +513,9 @@ static UIViewController *LCDesktopTopViewController(void) {
 + (void)install;
 @end
 
+static UIView *LCDesktopCapsuleView = nil;
+static BOOL LCDesktopSuppressTap = NO;
+
 @implementation LCDesktopEntry
 
 + (void)install {
@@ -464,29 +530,122 @@ static UIViewController *LCDesktopTopViewController(void) {
         }
         if (!scene) return;
         CGRect bounds = scene.coordinateSpace.bounds;
+        // Window is a bit larger than the 76x40 capsule to leave room
+        // for the soft shadow. Start at the right edge, above the tab bar.
         LCDesktopOverlayWindow = [[UIWindow alloc] initWithWindowScene:scene];
-        LCDesktopOverlayWindow.frame = CGRectMake(bounds.size.width - 76,
-                                                  bounds.size.height - 180, 60, 60);
+        LCDesktopOverlayWindow.frame = CGRectMake(bounds.size.width - 98,
+                                                  bounds.size.height - 186, 92, 56);
         LCDesktopOverlayWindow.windowLevel = UIWindowLevelAlert + 1;
         LCDesktopOverlayWindow.backgroundColor = UIColor.clearColor;
-        UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+
+        // Frosted-glass capsule, matching LiveContainer's floating bars.
+        UIView *capsule = [[UIView alloc] initWithFrame:CGRectMake(8, 8, 76, 40)];
+        capsule.layer.shadowColor = UIColor.blackColor.CGColor;
+        capsule.layer.shadowOpacity = 0.18;
+        capsule.layer.shadowRadius = 12;
+        capsule.layer.shadowOffset = CGSizeMake(0, 4);
+        UIBlurEffect *blur = [UIBlurEffect
+            effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
+        UIVisualEffectView *glass =
+            [[UIVisualEffectView alloc] initWithEffect:blur];
+        glass.frame = capsule.bounds;
+        glass.layer.cornerRadius = 20;
+        glass.layer.cornerCurve = kCACornerCurveContinuous;
+        glass.layer.borderWidth = 0.5;
+        glass.layer.borderColor = UIColor.separatorColor.CGColor;
+        glass.clipsToBounds = YES;
+        glass.userInteractionEnabled = NO;
+        [capsule addSubview:glass];
+
+        UIImageSymbolConfiguration *symbolConfig = [UIImageSymbolConfiguration
+            configurationWithPointSize:15 weight:UIImageSymbolWeightSemibold];
+        UIImageView *iconView = [[UIImageView alloc] initWithImage:
+            [UIImage systemImageNamed:@"square.grid.2x2"
+                    withConfiguration:symbolConfig]];
+        iconView.tintColor = UIColor.labelColor;
+        [iconView sizeToFit];
+        UILabel *label = [UILabel new];
+        label.text = @"桌面";
+        label.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+        label.textColor = UIColor.labelColor;
+        [label sizeToFit];
+        CGFloat contentWidth = iconView.bounds.size.width + 5 + label.bounds.size.width;
+        CGFloat startX = (76 - contentWidth) / 2;
+        iconView.center = CGPointMake(startX + iconView.bounds.size.width / 2, 20);
+        label.center = CGPointMake(startX + iconView.bounds.size.width + 5 +
+                                   label.bounds.size.width / 2, 20);
+        [glass.contentView addSubview:iconView];
+        [glass.contentView addSubview:label];
+        LCDesktopCapsuleView = capsule;
+
+        UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
         button.frame = LCDesktopOverlayWindow.bounds;
-        button.backgroundColor = [UIColor.systemBlueColor colorWithAlphaComponent:0.9];
-        button.layer.cornerRadius = 30;
-        button.tintColor = UIColor.whiteColor;
-        [button setTitle:@"桌面" forState:UIControlStateNormal];
-        button.titleLabel.font = [UIFont boldSystemFontOfSize:15];
         [button addTarget:self action:@selector(buttonTapped)
             forControlEvents:UIControlEventTouchUpInside];
+        [button addTarget:self action:@selector(buttonPressed)
+            forControlEvents:UIControlEventTouchDown];
+        [button addTarget:self action:@selector(buttonReleased)
+            forControlEvents:UIControlEventTouchUpOutside |
+                             UIControlEventTouchCancel];
+        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
+            initWithTarget:self action:@selector(buttonPanned:)];
+        [button addGestureRecognizer:pan];
+
         UIViewController *root = [UIViewController new];
         root.view.backgroundColor = UIColor.clearColor;
+        [root.view addSubview:capsule];
         [root.view addSubview:button];
         LCDesktopOverlayWindow.rootViewController = root;
         LCDesktopOverlayWindow.hidden = NO;
     });
 }
 
++ (void)buttonPressed {
+    [UIView animateWithDuration:0.15 animations:^{
+        LCDesktopCapsuleView.transform = CGAffineTransformMakeScale(0.94, 0.94);
+    }];
+}
+
++ (void)buttonReleased {
+    [UIView animateWithDuration:0.2 animations:^{
+        LCDesktopCapsuleView.transform = CGAffineTransformIdentity;
+    }];
+}
+
+// Drag to move; on release snap to the nearer screen edge.
++ (void)buttonPanned:(UIPanGestureRecognizer *)pan {
+    static CGPoint startCenter;
+    UIWindow *window = LCDesktopOverlayWindow;
+    if (!window) return;
+    CGRect screen = window.windowScene.coordinateSpace.bounds;
+    if (pan.state == UIGestureRecognizerStateBegan) {
+        startCenter = window.center;
+        LCDesktopSuppressTap = NO;
+    } else if (pan.state == UIGestureRecognizerStateChanged) {
+        CGPoint t = [pan translationInView:window];
+        if (hypot(t.x, t.y) > 8) LCDesktopSuppressTap = YES;
+        CGFloat x = MIN(MAX(startCenter.x + t.x, 54), screen.size.width - 54);
+        CGFloat y = MIN(MAX(startCenter.y + t.y, 90), screen.size.height - 120);
+        window.center = CGPointMake(x, y);
+    } else if (pan.state == UIGestureRecognizerStateEnded ||
+               pan.state == UIGestureRecognizerStateCancelled) {
+        [self buttonReleased];
+        CGFloat snappedX = window.center.x < screen.size.width / 2
+            ? 54 : screen.size.width - 54;
+        [UIView animateWithDuration:0.35 delay:0
+            usingSpringWithDamping:0.8 initialSpringVelocity:0.5
+            options:UIViewAnimationOptionCurveEaseOut animations:^{
+                window.center = CGPointMake(snappedX, window.center.y);
+            } completion:nil];
+    }
+}
+
 + (void)buttonTapped {
+    [self buttonReleased];
+    if (LCDesktopSuppressTap) { // it was a drag, not a tap
+        LCDesktopSuppressTap = NO;
+        return;
+    }
     LCDesktopListViewController *list = [LCDesktopListViewController new];
     UINavigationController *nav =
         [[UINavigationController alloc] initWithRootViewController:list];
