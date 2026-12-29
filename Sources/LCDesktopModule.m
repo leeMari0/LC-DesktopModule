@@ -482,6 +482,128 @@ static NSArray<NSDictionary *> *LCDesktopLeftoverIPAFiles(void) {
     return out;
 }
 
+// Packaged bundle id + version of an IPA file, cached by path+mtime.
+// Returns {bundleId, version} with empty strings when unreadable. This
+// is the exact-match signal for auto-filling a captured local file: a
+// file whose packaged bundle id equals a record's belongs to that app,
+// no guessing involved.
+static NSDictionary *LCDesktopIdentifiedIPAFile(NSString *path, NSDate *mtime) {
+    if (path.length == 0) return @{@"bundleId": @"", @"version": @""};
+    if (!mtime) {
+        NSDictionary *attrs = [NSFileManager.defaultManager
+            attributesOfItemAtPath:path error:nil];
+        mtime = attrs[NSFileModificationDate];
+    }
+    static NSMutableDictionary<NSString *, NSDictionary *> *cache = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [NSMutableDictionary dictionary]; });
+    NSString *key = [NSString stringWithFormat:@"%@|%@",
+        path, mtime ? LCDesktopISODateString(mtime) : @""];
+    NSDictionary *hit = cache[key];
+    if (hit) return hit;
+    BOOL previousSuppress = LCDesktopSuppressFileCapture;
+    LCDesktopSuppressFileCapture = YES;
+    NSString *version = nil;
+    NSString *bundleId = LCDesktopBundleIdInIPA(path, &version);
+    LCDesktopSuppressFileCapture = previousSuppress;
+    hit = @{@"bundleId": bundleId ?: @"", @"version": version ?: @""};
+    cache[key] = hit;
+    return hit;
+}
+
+// --- Pending auto-fill matching ----------------------------------------
+// Captured pending entries should fill themselves in; the user should
+// never have to pick from a list when the relation is clear. Signals,
+// strongest first: packaged bundle id of a local IPA (exact), then
+// name / bundle-id / version tokens appearing in the URL or file name,
+// then uniqueness (one empty record, one fresh capture). Only genuine
+// ambiguity stays manual.
+static NSString *LCDesktopCompactString(NSString *string) {
+    if (string.length == 0) return @"";
+    NSMutableString *out = [NSMutableString string];
+    NSString *lower = string.lowercaseString;
+    NSCharacterSet *alnum = NSCharacterSet.alphanumericCharacterSet;
+    for (NSUInteger i = 0; i < lower.length; i++) {
+        unichar c = [lower characterAtIndex:i];
+        if ([alnum characterIsMember:c]) {
+            [out appendFormat:@"%C", c];
+        }
+    }
+    return out;
+}
+
+static NSSet<NSString *> *LCDesktopTokenSet(NSString *string) {
+    if (string.length == 0) return [NSSet set];
+    NSArray<NSString *> *parts = [string.lowercaseString
+        componentsSeparatedByCharactersInSet:
+            NSCharacterSet.alphanumericCharacterSet.invertedSet];
+    NSMutableSet<NSString *> *tokens = [NSMutableSet set];
+    for (NSString *part in parts) {
+        if (part.length > 0) [tokens addObject:part];
+    }
+    return tokens;
+}
+
+// How strongly a pending entry's URL/path points at this record.
+// >= 30 counts as a token match; version alone (15) never does.
+static NSInteger LCDesktopPendingMatchScore(NSDictionary *entry,
+                                           NSDictionary *record) {
+    NSString *value = [entry[@"path"] length] > 0
+        ? entry[@"path"] : (entry[@"url"] ?: @"");
+    if (value.length == 0) return 0;
+    NSString *decoded = [value stringByRemovingPercentEncoding] ?: value;
+    NSString *compactValue = LCDesktopCompactString(decoded);
+    NSSet<NSString *> *tokens = LCDesktopTokenSet(decoded);
+    NSInteger score = 0;
+    for (NSString *bundleId in @[record[@"originalBundleIdentifier"] ?: @"",
+                                 record[@"bundleIdentifier"] ?: @""]) {
+        NSString *compactId = LCDesktopCompactString(bundleId);
+        if (compactId.length >= 5 &&
+            [compactValue containsString:compactId]) {
+            return 100;
+        }
+    }
+    NSString *name = record[@"name"] ?: @"";
+    NSString *compactName = LCDesktopCompactString(name);
+    if (compactName.length >= 2 &&
+        [compactValue containsString:compactName]) {
+        score += 80;
+    } else {
+        NSInteger nameScore = 0;
+        for (NSString *token in LCDesktopTokenSet(name)) {
+            if (token.length >= 3 && [tokens containsObject:token]) {
+                nameScore += 30;
+            }
+        }
+        score += MIN(nameScore, 60);
+    }
+    // Bundle folder name (com.example_123.app -> com/example): its
+    // distinctive components often show up in IPA file names.
+    NSString *bundleBase = [(record[@"bundleName"] ?: @"")
+        stringByDeletingPathExtension];
+    NSInteger bundleScore = 0;
+    for (NSString *token in LCDesktopTokenSet(bundleBase)) {
+        if (token.length < 3) continue;
+        if ([@[@"com", @"app", @"net", @"org", @"www"]
+                containsObject:token]) continue;
+        // Pure-number tokens are the reinstall timestamp, not identity.
+        if ([token rangeOfCharacterFromSet:
+                NSCharacterSet.decimalDigitCharacterSet.invertedSet]
+                .location == NSNotFound) continue;
+        if ([tokens containsObject:token]) bundleScore += 15;
+    }
+    score += MIN(bundleScore, 30);
+    if ([record[@"version"] length] > 0 &&
+        [tokens containsObject:[record[@"version"] lowercaseString]]) {
+        score += 15;
+    }
+    if ([record[@"buildVersion"] length] > 0 &&
+        [tokens containsObject:[record[@"buildVersion"] lowercaseString]]) {
+        score += 5;
+    }
+    return score;
+}
+
 @interface LCDesktopLedger : NSObject
 @property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *records;
 @property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *pending;
@@ -489,6 +611,10 @@ static NSArray<NSDictionary *> *LCDesktopLeftoverIPAFiles(void) {
 - (void)loadIfNeeded;
 - (void)save;
 - (void)syncWithApps:(NSArray<LCDesktopApp *> *)apps;
+// Detail-page fallback: fill an empty record from captured pending
+// entries automatically (exact > token > latest fresh). Returns YES
+// when the record changed. The manual picker stays as a re-pick entry.
+- (BOOL)autoFillPendingForRecord:(NSMutableDictionary *)record;
 - (NSMutableDictionary *)recordForBundleName:(NSString *)bundleName;
 - (NSArray<NSMutableDictionary *> *)uninstalledRecords;
 - (void)recordPendingURLString:(NSString *)urlString;
@@ -509,6 +635,21 @@ static NSArray<NSDictionary *> *LCDesktopLeftoverIPAFiles(void) {
 @property (nonatomic, copy) NSString *filePath;
 @property (nonatomic, copy) NSString *createdAt;
 @property (nonatomic) NSInteger syncCount;
+- (BOOL)recordIsEmptyForAutoFill:(NSDictionary *)record;
+- (void)identifyPendingEntry:(NSMutableDictionary *)entry;
+- (BOOL)pendingEntry:(NSDictionary *)entry
+    matchesRecordBundleId:(NSDictionary *)record;
+- (BOOL)pendingEntryHasKnownBundleId:(NSDictionary *)entry;
+- (void)applyPendingEntry:(NSDictionary *)entry
+                 toRecord:(NSMutableDictionary *)record;
+- (void)consumePendingEntry:(NSDictionary *)entry;
+- (NSMutableDictionary *)exactFilePendingForRecord:(NSDictionary *)record
+                                             among:(NSArray *)entries
+                                            strict:(BOOL)strict;
+- (NSMutableDictionary *)bestPendingForRecord:(NSDictionary *)record
+                                        among:(NSArray *)entries
+                         allowAmbiguousLatest:(BOOL)allowAmbiguousLatest;
+- (void)autoFillEmptyRecordsAtDate:(NSDate *)now firstSync:(BOOL)firstSync;
 @end
 
 @implementation LCDesktopLedger
@@ -634,6 +775,177 @@ static NSArray<NSDictionary *> *LCDesktopLeftoverIPAFiles(void) {
     return best;
 }
 
+// Empty = no link and no file path, and not a protected provenance.
+// Such records are the auto-fill candidates; manual/captured/local-file
+// values are never overwritten automatically.
+- (BOOL)recordIsEmptyForAutoFill:(NSDictionary *)record {
+    if ([record[@"installURL"] length] > 0) return NO;
+    if ([record[@"installFilePath"] length] > 0) return NO;
+    NSString *origin = record[@"origin"] ?: @"unknown";
+    return ![origin isEqualToString:@"manual"] &&
+           ![origin isEqualToString:@"captured"] &&
+           ![origin isEqualToString:@"local-file"];
+}
+
+// Stamp a file pending entry with its packaged bundle id + version when
+// readable, so exact matching works for captured files too (not just
+// leftover Inbox files). Retried while unknown: a file still being
+// copied in may not parse yet at capture time.
+- (void)identifyPendingEntry:(NSMutableDictionary *)entry {
+    if (![entry[@"kind"] isEqualToString:@"file"]) return;
+    if ([entry[@"path"] length] == 0) return;
+    if ([entry[@"bundleId"] length] > 0) return;
+    NSDictionary *identified =
+        LCDesktopIdentifiedIPAFile(entry[@"path"], nil);
+    if ([identified[@"bundleId"] length] > 0) {
+        entry[@"bundleId"] = identified[@"bundleId"];
+        entry[@"version"] = identified[@"version"] ?: @"";
+    }
+}
+
+- (BOOL)pendingEntryHasKnownBundleId:(NSDictionary *)entry {
+    return [entry[@"bundleId"] length] > 0;
+}
+
+- (BOOL)pendingEntry:(NSDictionary *)entry
+    matchesRecordBundleId:(NSDictionary *)record {
+    NSString *bundleId = entry[@"bundleId"] ?: @"";
+    if (bundleId.length == 0) return NO;
+    return [bundleId isEqualToString:
+                (record[@"originalBundleIdentifier"] ?: @"")] ||
+           [bundleId isEqualToString:(record[@"bundleIdentifier"] ?: @"")];
+}
+
+// Auto-fill application: the captured entry describes the install, so
+// it replaces the other kind's stale value (same as adoption).
+- (void)applyPendingEntry:(NSDictionary *)entry
+                 toRecord:(NSMutableDictionary *)record {
+    if ([entry[@"kind"] isEqualToString:@"file"] &&
+        [entry[@"path"] length] > 0) {
+        record[@"installFilePath"] = entry[@"path"];
+        record[@"installFileOrigin"] =
+            [entry[@"leftover"] boolValue] ? @"inbox-match" : @"local-file";
+        record[@"installURL"] = @"";
+        record[@"sourceURL"] = @"";
+        record[@"origin"] = @"local-file";
+    } else if ([entry[@"url"] length] > 0) {
+        record[@"installURL"] = entry[@"url"];
+        record[@"origin"] = @"captured";
+        record[@"installFilePath"] = @"";
+        record[@"installFileOrigin"] = @"";
+    }
+}
+
+- (void)consumePendingEntry:(NSDictionary *)entry {
+    NSMutableArray *kept = [NSMutableArray array];
+    for (NSMutableDictionary *candidate in self.pending) {
+        BOOL same = candidate == entry ||
+            ([entry[@"path"] length] > 0 &&
+             [candidate[@"path"] isEqualToString:entry[@"path"]]) ||
+            ([entry[@"url"] length] > 0 &&
+             [candidate[@"url"] isEqualToString:entry[@"url"]] &&
+             [candidate[@"time"] isEqualToString:(entry[@"time"] ?: @"")]);
+        if (!same) [kept addObject:candidate];
+    }
+    self.pending = kept;
+}
+
+// Exact packaged-bundle-id file match. Strict mode (sync): several
+// matching files only resolve via a unique version match, otherwise
+// ambiguous -> nil. Non-strict (detail page / install event): version
+// match wins, else the most recent matching file.
+- (NSMutableDictionary *)exactFilePendingForRecord:(NSDictionary *)record
+                                             among:(NSArray *)entries
+                                            strict:(BOOL)strict {
+    NSMutableArray<NSMutableDictionary *> *matches = [NSMutableArray array];
+    for (NSMutableDictionary *entry in entries) {
+        [self identifyPendingEntry:entry];
+        if (![self pendingEntry:entry matchesRecordBundleId:record]) continue;
+        if (![NSFileManager.defaultManager
+                fileExistsAtPath:entry[@"path"]]) continue;
+        [matches addObject:entry];
+    }
+    if (matches.count == 0) return nil;
+    if (matches.count == 1) return matches.firstObject;
+    if ([record[@"version"] length] > 0) {
+        NSMutableArray<NSMutableDictionary *> *sameVersion =
+            [NSMutableArray array];
+        for (NSMutableDictionary *entry in matches) {
+            if ([entry[@"version"] isEqualToString:record[@"version"]]) {
+                [sameVersion addObject:entry];
+            }
+        }
+        if (sameVersion.count == 1) return sameVersion.firstObject;
+        if (sameVersion.count > 1) matches = sameVersion;
+    }
+    if (strict) return nil;
+    NSMutableDictionary *best = nil;
+    NSDate *bestDate = nil;
+    for (NSMutableDictionary *entry in matches) {
+        NSDate *date = LCDesktopDateFromISOString(entry[@"time"]);
+        if (!bestDate || (date &&
+            [date compare:bestDate] == NSOrderedDescending)) {
+            best = entry;
+            bestDate = date;
+        }
+    }
+    return best;
+}
+
+// Best pending entry for one record among eligible entries: exact file
+// match first, then a unique highest token score. Entries whose known
+// packaged bundle id belongs to a different app are never eligible.
+// allowAmbiguousLatest (detail page / install event) falls back to the
+// most recent eligible entry; sync auto-fill passes NO here and uses
+// its own cross-candidate uniqueness rules instead.
+- (NSMutableDictionary *)bestPendingForRecord:(NSDictionary *)record
+                                        among:(NSArray *)entries
+                         allowAmbiguousLatest:(BOOL)allowAmbiguousLatest {
+    NSMutableArray<NSMutableDictionary *> *eligible = [NSMutableArray array];
+    for (NSMutableDictionary *entry in entries) {
+        [self identifyPendingEntry:entry];
+        if ([self pendingEntryHasKnownBundleId:entry] &&
+            ![self pendingEntry:entry matchesRecordBundleId:record]) {
+            continue;
+        }
+        [eligible addObject:entry];
+    }
+    NSMutableDictionary *exact = [self exactFilePendingForRecord:record
+                                                           among:eligible
+                                                          strict:NO];
+    if (exact) return exact;
+    NSMutableDictionary *best = nil;
+    NSInteger bestScore = 0;
+    BOOL tied = NO;
+    for (NSMutableDictionary *entry in eligible) {
+        NSInteger score = LCDesktopPendingMatchScore(entry, record);
+        if (score < 30) continue;
+        if (score > bestScore) {
+            best = entry;
+            bestScore = score;
+            tied = NO;
+        } else if (score == bestScore) {
+            tied = YES;
+        }
+    }
+    if (best && !tied) return best;
+    if (!allowAmbiguousLatest) return nil;
+    // Detail page: the user opened this app, so the most recent fresh
+    // capture is the intended fill even without a token signal.
+    NSMutableDictionary *latest = nil;
+    NSDate *latestDate = nil;
+    for (NSMutableDictionary *entry in eligible) {
+        NSDate *date = LCDesktopDateFromISOString(entry[@"time"]);
+        if (!date) continue;
+        if (!latestDate ||
+            [date compare:latestDate] == NSOrderedDescending) {
+            latest = entry;
+            latestDate = date;
+        }
+    }
+    return latest;
+}
+
 - (void)prunePending {
     NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:-7 * 24 * 3600];
     NSMutableArray *kept = [NSMutableArray array];
@@ -667,11 +979,19 @@ static NSArray<NSDictionary *> *LCDesktopLeftoverIPAFiles(void) {
         NSDate *mtime = file[@"mtime"];
         if ([mtime compare:cutoff] == NSOrderedAscending) continue;
         if ([known containsObject:file[@"path"]]) continue;
-        [self.pending addObject:[@{
+        NSMutableDictionary *entry = [@{
             @"kind": @"file",
             @"path": file[@"path"],
             @"time": LCDesktopISODateString(mtime),
-        } mutableCopy]];
+            @"leftover": @YES,
+        } mutableCopy];
+        NSDictionary *identified =
+            LCDesktopIdentifiedIPAFile(file[@"path"], mtime);
+        if ([identified[@"bundleId"] length] > 0) {
+            entry[@"bundleId"] = identified[@"bundleId"];
+            entry[@"version"] = identified[@"version"] ?: @"";
+        }
+        [self.pending addObject:entry];
         [known addObject:file[@"path"]];
     }
 }
@@ -682,30 +1002,16 @@ static NSArray<NSDictionary *> *LCDesktopLeftoverIPAFiles(void) {
 // empty rather than guess).
 - (void)backfillLocalFilePathsFromLeftoverFiles:(NSArray<NSDictionary *> *)files {
     if (files.count == 0) return;
-    static NSMutableDictionary<NSString *, NSDictionary *> *cache = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ cache = [NSMutableDictionary dictionary]; });
     NSMutableArray<NSDictionary *> *identified = [NSMutableArray array];
-    LCDesktopSuppressFileCapture = YES;
     for (NSDictionary *file in files) {
-        NSString *key = [NSString stringWithFormat:@"%@|%@",
-            file[@"path"], LCDesktopISODateString(file[@"mtime"])];
-        NSDictionary *hit = cache[key];
-        if (!hit) {
-            NSString *version = nil;
-            NSString *bundleId =
-                LCDesktopBundleIdInIPA(file[@"path"], &version);
-            hit = @{@"bundleId": bundleId ?: @"",
-                    @"version": version ?: @""};
-            cache[key] = hit;
-        }
+        NSDictionary *hit =
+            LCDesktopIdentifiedIPAFile(file[@"path"], file[@"mtime"]);
         if ([hit[@"bundleId"] length] > 0) {
             [identified addObject:@{@"path": file[@"path"],
                                     @"bundleId": hit[@"bundleId"],
                                     @"version": hit[@"version"]}];
         }
     }
-    LCDesktopSuppressFileCapture = NO;
     if (identified.count == 0) return;
     for (NSMutableDictionary *record in self.records) {
         if (![record[@"installed"] boolValue]) continue;
@@ -741,12 +1047,188 @@ static NSArray<NSDictionary *> *LCDesktopLeftoverIPAFiles(void) {
     }
 }
 
+// Auto-fill empty installed records from captured pending entries, so
+// a capture lands on its app without the user picking it by hand.
+// Order: exact packaged-bundle-id file match (any age, file must still
+// exist, first sync included), then token matches that are unique on
+// both sides, then uniqueness (single empty candidate adopts the best
+// fresh capture). Fresh = inside the same 2-hour window adoption uses.
+// Genuine ambiguity (several candidates, several captures, no token
+// signal) is left for the detail page, which auto-fills on open.
+- (void)autoFillEmptyRecordsAtDate:(NSDate *)now firstSync:(BOOL)firstSync {
+    // Exact file matches first; also drop pending entries whose path a
+    // record already carries (e.g. just backfilled from a leftover).
+    NSMutableArray *kept = [NSMutableArray array];
+    NSMutableSet<NSString *> *recordedPaths = [NSMutableSet set];
+    for (NSDictionary *record in self.records) {
+        if ([record[@"installFilePath"] length] > 0) {
+            [recordedPaths addObject:record[@"installFilePath"]];
+        }
+    }
+    for (NSMutableDictionary *entry in self.pending) {
+        if ([entry[@"path"] length] > 0 &&
+            [recordedPaths containsObject:entry[@"path"]]) {
+            continue;
+        }
+        [kept addObject:entry];
+    }
+    self.pending = kept;
+
+    for (NSMutableDictionary *record in self.records) {
+        if (![record[@"installed"] boolValue]) continue;
+        if (![self recordIsEmptyForAutoFill:record]) continue;
+        NSMutableDictionary *exact =
+            [self exactFilePendingForRecord:record
+                                      among:self.pending
+                                     strict:YES];
+        if (exact) {
+            [self applyPendingEntry:exact toRecord:record];
+            [self consumePendingEntry:exact];
+        }
+    }
+
+    NSDate *earliest = [now dateByAddingTimeInterval:-2 * 3600];
+    BOOL progressed = YES;
+    while (progressed) {
+        progressed = NO;
+        NSMutableArray<NSMutableDictionary *> *candidates =
+            [NSMutableArray array];
+        for (NSMutableDictionary *record in self.records) {
+            if ([record[@"installed"] boolValue] &&
+                [self recordIsEmptyForAutoFill:record]) {
+                [candidates addObject:record];
+            }
+        }
+        NSMutableArray<NSMutableDictionary *> *fresh =
+            [NSMutableArray array];
+        for (NSMutableDictionary *entry in self.pending) {
+            NSDate *date = LCDesktopDateFromISOString(entry[@"time"]);
+            if (!date || [date compare:earliest] == NSOrderedAscending) {
+                continue;
+            }
+            [self identifyPendingEntry:entry];
+            [fresh addObject:entry];
+        }
+        if (candidates.count == 0 || fresh.count == 0) break;
+
+        // Token phase: a capture fills a record only when it token-
+        // matches exactly one candidate and is that candidate's unique
+        // best capture. Known-bundle-id files never enter this phase
+        // for a different app (exact phase above owns them).
+        for (NSMutableDictionary *entry in fresh) {
+            NSMutableArray<NSMutableDictionary *> *matched =
+                [NSMutableArray array];
+            for (NSMutableDictionary *record in candidates) {
+                if ([self pendingEntryHasKnownBundleId:entry] &&
+                    ![self pendingEntry:entry
+                        matchesRecordBundleId:record]) {
+                    continue;
+                }
+                if (LCDesktopPendingMatchScore(entry, record) >= 30) {
+                    [matched addObject:record];
+                }
+            }
+            if (matched.count != 1) continue;
+            NSMutableDictionary *record = matched.firstObject;
+            NSMutableDictionary *best =
+                [self bestPendingForRecord:record
+                                     among:fresh
+                      allowAmbiguousLatest:NO];
+            if (best == entry) {
+                [self applyPendingEntry:entry toRecord:record];
+                [self consumePendingEntry:entry];
+                progressed = YES;
+                break;
+            }
+        }
+        if (progressed) continue;
+
+        // Uniqueness phase: one empty candidate adopts its best fresh
+        // capture (token-best, else most recent). On the first sync
+        // every stock app is a candidate, so also require a single
+        // fresh capture -- many-to-many with no signal stays manual.
+        if (candidates.count == 1 &&
+            (!firstSync || fresh.count == 1)) {
+            NSMutableDictionary *record = candidates.firstObject;
+            NSMutableDictionary *best =
+                [self bestPendingForRecord:record
+                                     among:fresh
+                      allowAmbiguousLatest:YES];
+            if (best) {
+                [self applyPendingEntry:best toRecord:record];
+                [self consumePendingEntry:best];
+                progressed = YES;
+            }
+        }
+    }
+}
+
+// Detail-page fallback: opening an empty record is itself the signal
+// which app a capture belongs to, so fill it right there -- exact
+// file match, else token-best fresh capture, else the most recent
+// fresh capture -- and show the filled result. The manual picker
+// remains for re-picking a different capture afterwards.
+- (BOOL)autoFillPendingForRecord:(NSMutableDictionary *)record {
+    [self loadIfNeeded];
+    if (!record || ![self recordIsEmptyForAutoFill:record]) return NO;
+    NSArray<NSDictionary *> *leftoverFiles = LCDesktopLeftoverIPAFiles();
+    [self refreshPendingFromLeftoverFiles:leftoverFiles];
+    if ([record[@"installed"] boolValue]) {
+        [self backfillLocalFilePathsFromLeftoverFiles:leftoverFiles];
+    }
+    if (![self recordIsEmptyForAutoFill:record]) {
+        // Backfilled from a leftover IPA; drop its pending twin.
+        NSMutableArray *kept = [NSMutableArray array];
+        for (NSMutableDictionary *entry in self.pending) {
+            if ([entry[@"path"] length] > 0 &&
+                [entry[@"path"] isEqualToString:record[@"installFilePath"]]) {
+                continue;
+            }
+            [kept addObject:entry];
+        }
+        self.pending = kept;
+        [self save];
+        return YES;
+    }
+    NSMutableDictionary *exact =
+        [self exactFilePendingForRecord:record
+                                  among:self.pending
+                                 strict:NO];
+    if (exact) {
+        [self applyPendingEntry:exact toRecord:record];
+        [self consumePendingEntry:exact];
+        [self save];
+        return YES;
+    }
+    NSDate *earliest = [NSDate dateWithTimeIntervalSinceNow:-2 * 3600];
+    NSMutableArray<NSMutableDictionary *> *fresh = [NSMutableArray array];
+    for (NSMutableDictionary *entry in self.pending) {
+        NSDate *date = LCDesktopDateFromISOString(entry[@"time"]);
+        if (!date || [date compare:earliest] == NSOrderedAscending) continue;
+        [fresh addObject:entry];
+    }
+    NSMutableDictionary *best =
+        [self bestPendingForRecord:record
+                             among:fresh
+              allowAmbiguousLatest:YES];
+    if (!best) {
+        [self prunePending];
+        [self save];
+        return NO;
+    }
+    [self applyPendingEntry:best toRecord:record];
+    [self consumePendingEntry:best];
+    [self save];
+    return YES;
+}
+
 // Upsert the scanned apps into the ledger. New bundles and version
-// changes adopt the most recent captured pending entry -- a download
-// URL (origin=captured) or a local IPA file (origin=local-file).
-// The very first sync never adopts: every pre-existing app looks "new"
-// then, and a stray pending entry would land on the wrong app. It stays
-// in pending for manual association from the detail page instead.
+// changes adopt a captured pending entry -- exact file match first,
+// then token-best, then most recent inside the freshness window.
+// The very first sync does not adopt by recency (every pre-existing
+// app looks "new" then); exact/token/uniqueness auto-fill below still
+// applies, and anything ambiguous fills on detail-page open instead
+// of waiting for a manual pick.
 - (void)syncWithApps:(NSArray<LCDesktopApp *> *)apps {
     [self loadIfNeeded];
     NSArray<NSDictionary *> *leftoverFiles = LCDesktopLeftoverIPAFiles();
@@ -850,24 +1332,24 @@ static NSArray<NSDictionary *> *LCDesktopLeftoverIPAFiles(void) {
                     }
                 }
             }
-            NSMutableDictionary *pending = [self latestPendingSince:earliest];
+            NSMutableArray<NSMutableDictionary *> *fresh =
+                [NSMutableArray array];
+            for (NSMutableDictionary *entry in self.pending) {
+                NSDate *date = LCDesktopDateFromISOString(entry[@"time"]);
+                if (date &&
+                    [date compare:earliest] != NSOrderedAscending) {
+                    [fresh addObject:entry];
+                }
+            }
+            NSMutableDictionary *pending =
+                [self bestPendingForRecord:record
+                                     among:fresh
+                      allowAmbiguousLatest:YES];
             if (pending) {
                 // The adopted entry describes this install event, so it
                 // replaces the other kind's stale value.
-                if ([pending[@"kind"] isEqualToString:@"file"] &&
-                    [pending[@"path"] length] > 0) {
-                    record[@"installFilePath"] = pending[@"path"];
-                    record[@"installFileOrigin"] = @"local-file";
-                    record[@"installURL"] = @"";
-                    record[@"sourceURL"] = @"";
-                    record[@"origin"] = @"local-file";
-                } else if ([pending[@"url"] length] > 0) {
-                    record[@"installURL"] = pending[@"url"];
-                    record[@"origin"] = @"captured";
-                    record[@"installFilePath"] = @"";
-                    record[@"installFileOrigin"] = @"";
-                }
-                [self.pending removeObject:pending];
+                [self applyPendingEntry:pending toRecord:record];
+                [self consumePendingEntry:pending];
             }
         }
     }
@@ -883,6 +1365,9 @@ static NSArray<NSDictionary *> *LCDesktopLeftoverIPAFiles(void) {
         }
     }
     [self backfillLocalFilePathsFromLeftoverFiles:leftoverFiles];
+    // Captures fill empty records by themselves (exact / token /
+    // uniqueness); the user never has to pick when it is clear.
+    [self autoFillEmptyRecordsAtDate:now firstSync:firstSync];
     [self prunePending];
     [self save];
 }
@@ -919,15 +1404,20 @@ static NSArray<NSDictionary *> *LCDesktopLeftoverIPAFiles(void) {
         for (NSMutableDictionary *entry in self.pending) {
             if ([entry[@"path"] isEqualToString:path]) {
                 entry[@"time"] = LCDesktopISODateString([NSDate date]);
+                [self identifyPendingEntry:entry];
                 [self save];
                 return;
             }
         }
-        [self.pending addObject:[@{
+        NSMutableDictionary *entry = [@{
             @"kind": @"file",
             @"path": path,
             @"time": LCDesktopISODateString([NSDate date]),
-        } mutableCopy]];
+        } mutableCopy];
+        // Stamp the packaged bundle id right away when readable, so
+        // sync can exact-match this capture to its app by itself.
+        [self identifyPendingEntry:entry];
+        [self.pending addObject:entry];
         [self prunePending];
         [self save];
     });
@@ -970,7 +1460,8 @@ static NSArray<NSDictionary *> *LCDesktopLeftoverIPAFiles(void) {
     if ([entry[@"kind"] isEqualToString:@"file"] &&
         [entry[@"path"] length] > 0) {
         record[@"installFilePath"] = entry[@"path"];
-        record[@"installFileOrigin"] = @"local-file";
+        record[@"installFileOrigin"] =
+            [entry[@"leftover"] boolValue] ? @"inbox-match" : @"local-file";
         NSString *origin = record[@"origin"] ?: @"unknown";
         if ([record[@"installURL"] length] == 0 ||
             [origin isEqualToString:@"source-match"] ||
@@ -981,15 +1472,7 @@ static NSArray<NSDictionary *> *LCDesktopLeftoverIPAFiles(void) {
         record[@"installURL"] = entry[@"url"];
         record[@"origin"] = @"captured";
     }
-    NSMutableArray *kept = [NSMutableArray array];
-    for (NSMutableDictionary *candidate in self.pending) {
-        BOOL same = ([entry[@"path"] length] > 0 &&
-                     [candidate[@"path"] isEqualToString:entry[@"path"]]) ||
-                    ([entry[@"url"] length] > 0 &&
-                     [candidate[@"url"] isEqualToString:entry[@"url"]]);
-        if (!same) [kept addObject:candidate];
-    }
-    self.pending = kept;
+    [self consumePendingEntry:entry];
     [self save];
 }
 
@@ -1724,6 +2207,9 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    // Captured install records fill themselves in on open; the user
+    // only re-picks manually if the auto-filled one is wrong.
+    [LCDesktopLedger.sharedLedger autoFillPendingForRecord:self.record];
     self.title = self.record[@"name"] ?: @"App";
     self.navigationItem.largeTitleDisplayMode =
         UINavigationItemLargeTitleDisplayModeNever;
@@ -1748,82 +2234,61 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
         version = [NSString stringWithFormat:@"%@ (%@)",
                    version, record[@"buildVersion"]];
     }
-    [info addObject:@{@"title": @"版本", @"value": version}];
-    [info addObject:@{@"title": @"Bundle ID",
-                      @"value": record[@"bundleIdentifier"] ?: @""}];
     BOOL installed = [record[@"installed"] boolValue];
-    [info addObject:@{@"title": @"状态",
-                      @"value": installed
-                          ? ([record[@"isShared"] boolValue]
-                                 ? @"已安装 · 共享" : @"已安装 · 私有")
-                          : @"已卸载（记录保留）"}];
-    if ([record[@"firstSeen"] length] > 0) {
-        [info addObject:@{@"title": @"首次记录",
-                          @"value": [self shortDate:record[@"firstSeen"]]}];
-    }
-    if ([record[@"lastSeen"] length] > 0) {
-        [info addObject:@{@"title": @"最近确认",
-                          @"value": [self shortDate:record[@"lastSeen"]]}];
+    NSString *state = installed
+        ? ([record[@"isShared"] boolValue]
+               ? @"已安装 · 共享" : @"已安装 · 私有")
+        : @"已卸载（记录保留）";
+    [info addObject:@{@"title": @"版本",
+                      @"value": version.length > 0
+                          ? [NSString stringWithFormat:@"%@ · %@", version, state]
+                          : state}];
+    // Bundle ID row doubles as the copy menu (Bundle ID / launch URL),
+    // so neither needs its own action row.
+    [info addObject:@{@"title": @"Bundle ID",
+                      @"value": record[@"bundleIdentifier"] ?: @"",
+                      @"action": @"bundleMenu"}];
+    if ([record[@"firstSeen"] length] > 0 ||
+        [record[@"lastSeen"] length] > 0) {
+        NSString *first = [self compactDate:record[@"firstSeen"]];
+        NSString *last = [self compactDate:record[@"lastSeen"]];
+        NSString *value = [first isEqualToString:last] || last.length == 0
+            ? first
+            : [NSString stringWithFormat:@"%@ → %@", first, last];
+        [info addObject:@{@"title": @"记录时间", @"value": value}];
     }
 
+    // Actions live on the info rows themselves (tap a row for its
+    // menu); provenance is a subtitle, not its own row. The only
+    // standalone action left is shortcut generation.
     NSMutableArray *link = [NSMutableArray array];
-    [link addObject:@{@"title": @"安装链接",
-                      @"value": installURL.length > 0 ? installURL : @"未记录",
-                      @"multiline": @YES}];
-    [link addObject:@{@"title": @"链接来源",
-                      @"value": LCDesktopOriginLabel(record[@"origin"])}];
-    [link addObject:@{@"title": @"安装文件",
-                      @"value": installFilePath.length > 0
-                          ? installFilePath : @"未记录",
-                      @"multiline": @YES}];
-    if (installFilePath.length > 0) {
-        [link addObject:@{@"title": @"文件来源",
-                          @"value": LCDesktopFileOriginLabel(
-                              record[@"installFileOrigin"])}];
-    }
+    NSString *linkSubtitle = installURL.length > 0
+        ? [NSString stringWithFormat:@"%@\n%@ · 点按操作",
+              installURL, LCDesktopOriginLabel(record[@"origin"])]
+        : @"未记录 · 点按补录";
+    [link addObject:@{@"title": @"安装链接", @"value": linkSubtitle,
+                      @"multiline": @YES, @"action": @"installMenu"}];
+    NSString *fileSubtitle = installFilePath.length > 0
+        ? [NSString stringWithFormat:@"%@\n%@ · 点按操作",
+              installFilePath,
+              LCDesktopFileOriginLabel(record[@"installFileOrigin"])]
+        : @"未记录 · 点按补录";
+    [link addObject:@{@"title": @"安装文件", @"value": fileSubtitle,
+                      @"multiline": @YES, @"action": @"fileMenu"}];
     if (sourceURL.length > 0) {
-        [link addObject:@{@"title": @"源地址", @"value": sourceURL,
-                          @"multiline": @YES}];
+        [link addObject:@{@"title": @"源地址",
+                          @"value": [sourceURL stringByAppendingString:
+                              @"\n点按复制"],
+                          @"multiline": @YES, @"action": @"copySource"}];
     }
 
-    NSMutableArray *actions = [NSMutableArray array];
+    NSMutableArray *sections = [NSMutableArray arrayWithObjects:info, link, nil];
     if (self.app) {
-        [actions addObject:@{@"title": @"生成快捷指令",
-                             @"action": @"shortcut", @"icon": @"bolt.fill"}];
+        [sections addObject:@[@{@"title": @"生成快捷指令",
+                                @"action": @"shortcut",
+                                @"icon": @"bolt.fill"}]];
     }
-    if (installURL.length > 0) {
-        [actions addObject:@{@"title": @"复制安装链接",
-                             @"action": @"copyInstall", @"icon": @"doc.on.doc"}];
-        NSString *scheme = [NSURL URLWithString:installURL].scheme.lowercaseString;
-        if ([scheme isEqualToString:@"http"] ||
-            [scheme isEqualToString:@"https"] ||
-            [scheme isEqualToString:@"itms-services"]) {
-            [actions addObject:@{@"title": @"打开安装链接（重新安装）",
-                                 @"action": @"openInstall",
-                                 @"icon": @"arrow.down.app"}];
-        }
-    }
-    [actions addObject:@{@"title": installURL.length > 0
-                             ? @"编辑安装链接" : @"补录安装链接",
-                         @"action": @"editInstall", @"icon": @"pencil"}];
-    if (installFilePath.length > 0) {
-        [actions addObject:@{@"title": @"复制安装文件路径",
-                             @"action": @"copyFilePath",
-                             @"icon": @"doc.on.doc"}];
-    }
-    [actions addObject:@{@"title": installFilePath.length > 0
-                             ? @"编辑安装文件路径" : @"补录安装文件路径",
-                         @"action": @"editFilePath", @"icon": @"folder"}];
-    if (LCDesktopLedger.sharedLedger.pending.count > 0) {
-        [actions addObject:@{@"title": @"从捕获记录选择",
-                             @"action": @"pickPending",
-                             @"icon": @"clock.arrow.circlepath"}];
-    }
-    if ([record[@"launchURL"] length] > 0) {
-        [actions addObject:@{@"title": @"复制启动 URL",
-                             @"action": @"copyLaunch", @"icon": @"link"}];
-    }
-    return @[info, link, actions];
+    return sections;
 }
 
 - (NSString *)shortDate:(NSString *)isoString {
@@ -1838,13 +2303,25 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
     return [formatter stringFromDate:date];
 }
 
+- (NSString *)compactDate:(NSString *)isoString {
+    NSDate *date = LCDesktopDateFromISOString(isoString);
+    if (!date) return isoString ?: @"";
+    static NSDateFormatter *formatter = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        formatter = [NSDateFormatter new];
+        formatter.dateFormat = @"MM-dd HH:mm";
+    });
+    return [formatter stringFromDate:date];
+}
+
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     return (NSInteger)[self sections].count;
 }
 
 - (NSString *)tableView:(UITableView *)tableView
     titleForHeaderInSection:(NSInteger)section {
-    return @[@"应用信息", @"安装来源", @"操作"][(NSUInteger)section];
+    return @[@"应用信息", @"安装来源", @""][(NSUInteger)section];
 }
 
 - (NSInteger)tableView:(UITableView *)tableView
@@ -1857,9 +2334,10 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
     NSDictionary *row = [self sections][(NSUInteger)indexPath.section]
                                       [(NSUInteger)indexPath.row];
     BOOL isAction = row[@"action"] != nil;
+    BOOL isButton = row[@"icon"] != nil;
     BOOL multiline = [row[@"multiline"] boolValue];
     NSString *identifier = multiline ? @"detailMultiline"
-        : (isAction ? @"detailAction" : @"detailValue");
+        : (isButton ? @"detailAction" : @"detailValue");
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:identifier];
     if (!cell) {
         cell = [[UITableViewCell alloc]
@@ -1869,7 +2347,7 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
     }
     cell.textLabel.text = row[@"title"];
     cell.textLabel.font = [UIFont systemFontOfSize:16];
-    if (isAction) {
+    if (isButton) {
         cell.detailTextLabel.text = nil;
         cell.imageView.image = [UIImage systemImageNamed:row[@"icon"]];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -1879,14 +2357,22 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
         cell.detailTextLabel.numberOfLines = 0;
         cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
         cell.imageView.image = nil;
-        cell.accessoryType = UITableViewCellAccessoryNone;
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.accessoryType = isAction
+            ? UITableViewCellAccessoryDisclosureIndicator
+            : UITableViewCellAccessoryNone;
+        cell.selectionStyle = isAction
+            ? UITableViewCellSelectionStyleDefault
+            : UITableViewCellSelectionStyleNone;
     } else {
         cell.detailTextLabel.text = row[@"value"];
         cell.detailTextLabel.numberOfLines = 1;
         cell.imageView.image = nil;
-        cell.accessoryType = UITableViewCellAccessoryNone;
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.accessoryType = isAction
+            ? UITableViewCellAccessoryDisclosureIndicator
+            : UITableViewCellAccessoryNone;
+        cell.selectionStyle = isAction
+            ? UITableViewCellSelectionStyleDefault
+            : UITableViewCellSelectionStyleNone;
     }
     return cell;
 }
@@ -1898,29 +2384,130 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
                                       [(NSUInteger)indexPath.row];
     NSString *action = row[@"action"];
     if (!action) return;
+    CGRect sourceRect = [tableView rectForRowAtIndexPath:indexPath];
     if ([action isEqualToString:@"shortcut"]) {
         if (self.app && self.onGenerateShortcut) {
             self.onGenerateShortcut(self.app);
         }
-    } else if ([action isEqualToString:@"copyInstall"]) {
-        [self copyText:self.record[@"installURL"] label:@"安装链接"];
-    } else if ([action isEqualToString:@"copyLaunch"]) {
-        [self copyText:self.record[@"launchURL"] label:@"启动 URL"];
-    } else if ([action isEqualToString:@"openInstall"]) {
-        NSURL *url = [NSURL URLWithString:self.record[@"installURL"] ?: @""];
-        if (url) {
-            [UIApplication.sharedApplication openURL:url options:@{}
-                completionHandler:nil];
-        }
-    } else if ([action isEqualToString:@"editInstall"]) {
-        [self editInstallURL];
-    } else if ([action isEqualToString:@"copyFilePath"]) {
-        [self copyText:self.record[@"installFilePath"] label:@"安装文件路径"];
-    } else if ([action isEqualToString:@"editFilePath"]) {
-        [self editInstallFilePath];
-    } else if ([action isEqualToString:@"pickPending"]) {
-        [self pickPendingEntry];
+    } else if ([action isEqualToString:@"installMenu"]) {
+        [self showInstallMenuFromRect:sourceRect];
+    } else if ([action isEqualToString:@"fileMenu"]) {
+        [self showFileMenuFromRect:sourceRect];
+    } else if ([action isEqualToString:@"bundleMenu"]) {
+        [self showBundleMenuFromRect:sourceRect];
+    } else if ([action isEqualToString:@"copySource"]) {
+        [self copyText:self.record[@"sourceURL"] label:@"源地址"];
     }
+}
+
+// Tap-a-row menus: every install-link / install-file / identity action
+// lives on its own row, so the detail page needs no action section.
+- (UIAlertController *)menuSheetWithTitle:(NSString *)title
+                                 fromRect:(CGRect)sourceRect {
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:title message:nil
+        preferredStyle:UIAlertControllerStyleActionSheet];
+    sheet.popoverPresentationController.sourceView = self.tableView;
+    sheet.popoverPresentationController.sourceRect = sourceRect;
+    return sheet;
+}
+
+- (void)showInstallMenuFromRect:(CGRect)sourceRect {
+    NSString *installURL = self.record[@"installURL"] ?: @"";
+    UIAlertController *sheet = [self menuSheetWithTitle:@"安装链接"
+                                               fromRect:sourceRect];
+    __weak typeof(self) weakSelf = self;
+    if (installURL.length > 0) {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"复制链接"
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
+                [weakSelf copyText:weakSelf.record[@"installURL"]
+                             label:@"安装链接"];
+            }]];
+        NSString *scheme =
+            [NSURL URLWithString:installURL].scheme.lowercaseString;
+        if ([scheme isEqualToString:@"http"] ||
+            [scheme isEqualToString:@"https"] ||
+            [scheme isEqualToString:@"itms-services"]) {
+            [sheet addAction:[UIAlertAction
+                actionWithTitle:@"打开链接重新安装"
+                style:UIAlertActionStyleDefault
+                handler:^(UIAlertAction *act) {
+                    NSURL *url = [NSURL URLWithString:
+                        weakSelf.record[@"installURL"] ?: @""];
+                    if (url) {
+                        [UIApplication.sharedApplication openURL:url
+                            options:@{} completionHandler:nil];
+                    }
+                }]];
+        }
+    }
+    [sheet addAction:[UIAlertAction
+        actionWithTitle:installURL.length > 0 ? @"编辑链接" : @"补录链接"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
+            [weakSelf editInstallURL];
+        }]];
+    if (LCDesktopLedger.sharedLedger.pending.count > 0) {
+        [sheet addAction:[UIAlertAction
+            actionWithTitle:installURL.length > 0
+                ? @"从捕获记录改选" : @"从捕获记录选择"
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
+                [weakSelf pickPendingEntry];
+            }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)showFileMenuFromRect:(CGRect)sourceRect {
+    NSString *filePath = self.record[@"installFilePath"] ?: @"";
+    UIAlertController *sheet = [self menuSheetWithTitle:@"安装文件"
+                                               fromRect:sourceRect];
+    __weak typeof(self) weakSelf = self;
+    if (filePath.length > 0) {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"复制路径"
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
+                [weakSelf copyText:weakSelf.record[@"installFilePath"]
+                             label:@"安装文件路径"];
+            }]];
+    }
+    [sheet addAction:[UIAlertAction
+        actionWithTitle:filePath.length > 0 ? @"编辑路径" : @"补录路径"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
+            [weakSelf editInstallFilePath];
+        }]];
+    if (LCDesktopLedger.sharedLedger.pending.count > 0) {
+        [sheet addAction:[UIAlertAction
+            actionWithTitle:filePath.length > 0
+                ? @"从捕获记录改选" : @"从捕获记录选择"
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
+                [weakSelf pickPendingEntry];
+            }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)showBundleMenuFromRect:(CGRect)sourceRect {
+    UIAlertController *sheet = [self menuSheetWithTitle:@"Bundle ID"
+                                               fromRect:sourceRect];
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:[UIAlertAction actionWithTitle:@"复制 Bundle ID"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
+            [weakSelf copyText:weakSelf.record[@"bundleIdentifier"]
+                         label:@"Bundle ID"];
+        }]];
+    if ([self.record[@"launchURL"] length] > 0) {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"复制启动 URL"
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
+                [weakSelf copyText:weakSelf.record[@"launchURL"]
+                             label:@"启动 URL"];
+            }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 - (void)copyText:(NSString *)text label:(NSString *)label {
@@ -2000,8 +2587,8 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
         LCDesktopLedger.sharedLedger.pending;
     UIAlertController *sheet = [UIAlertController
         alertControllerWithTitle:@"捕获到的安装记录"
-        message:@"选一条关联到这个 App（安装时在 LiveContainer 里"
-                @"观察到的下载链接或 IPA 文件）。"
+        message:@"自动填的不对时，在这里改选一条关联到这个 App"
+                @"（安装时在 LiveContainer 里观察到的下载链接或 IPA 文件）。"
         preferredStyle:UIAlertControllerStyleActionSheet];
     __weak typeof(self) weakSelf = self;
     // Newest first.
