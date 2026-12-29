@@ -58,6 +58,50 @@ static BOOL LCDesktopIsHostProcess(void) {
     return [lcMainBundle.bundlePath isEqualToString:NSBundle.mainBundle.bundlePath];
 }
 
+#pragma mark - Floating button manual switch
+
+// Manual on/off for the floating button, independent of the automatic
+// guest-in-front hiding: the user can hide the button right away and
+// bring it back without restarting LiveContainer (list switch, long
+// press on the button to hide, shake to restore). Persisted so the
+// choice survives relaunches; default on. Only the button is switched
+// -- install capture/record keeping keeps running while it is hidden.
+static NSString *const LCDesktopFloatingButtonEnabledKey =
+    @"LCDesktopFloatingButtonEnabled";
+
+static BOOL LCDesktopFloatingButtonEnabled(void) {
+    NSNumber *value = [NSUserDefaults.standardUserDefaults
+        objectForKey:LCDesktopFloatingButtonEnabledKey];
+    return value ? value.boolValue : YES;
+}
+
+// Defined in the floating-entry section below.
+static void LCDesktopUpdateOverlayVisibility(void);
+static UIViewController *LCDesktopTopViewController(void);
+
+static void LCDesktopSetFloatingButtonEnabled(BOOL enabled, BOOL showHint) {
+    [NSUserDefaults.standardUserDefaults setBool:enabled
+        forKey:LCDesktopFloatingButtonEnabledKey];
+    [NSUserDefaults.standardUserDefaults synchronize];
+    LCDesktopUpdateOverlayVisibility();
+    if (enabled || !showHint) return;
+    // Delayed: when hiding from the long-press sheet, that sheet is
+    // still dismissing and an immediate presentation would be dropped.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (LCDesktopFloatingButtonEnabled()) return;
+        UIViewController *top = LCDesktopTopViewController();
+        if (!top || top.presentedViewController) return;
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"悬浮按钮已隐藏"
+            message:@"摇一摇手机即可恢复显示，不用重启。"
+            preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"知道了"
+            style:UIAlertActionStyleDefault handler:nil]];
+        [top presentViewController:alert animated:YES completion:nil];
+    });
+}
+
 #pragma mark - App model / scanning
 
 @interface LCDesktopApp : NSObject
@@ -1973,6 +2017,7 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
 
 @interface LCDesktopListViewController : UITableViewController
 @property (nonatomic, strong) NSArray<LCDesktopApp *> *apps;
+@property (nonatomic, strong) UISwitch *floatingButtonSwitch;
 @property (nonatomic, strong) UIDocumentInteractionController *docController;
 @property (nonatomic) BOOL generatingShortcut;
 @end
@@ -2018,8 +2063,30 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
     CGSize fit = [hint sizeThatFits:CGSizeMake(width - 64, CGFLOAT_MAX)];
     hint.frame = CGRectMake(32, 12, width - 64, fit.height);
     UIView *header = [[UIView alloc]
-        initWithFrame:CGRectMake(0, 0, width, fit.height + 20)];
+        initWithFrame:CGRectMake(0, 0, width, fit.height + 68)];
     [header addSubview:hint];
+
+    // Instant floating-button switch: takes effect immediately, no
+    // LiveContainer restart. Turning it off hides the button behind
+    // this list right away; shake the phone to bring it back (or flip
+    // this switch back on before closing the list).
+    UILabel *switchLabel = [UILabel new];
+    switchLabel.text = @"悬浮按钮";
+    switchLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    switchLabel.frame = CGRectMake(32, fit.height + 20, 160, 28);
+    [header addSubview:switchLabel];
+    self.floatingButtonSwitch = [UISwitch new];
+    self.floatingButtonSwitch.on = LCDesktopFloatingButtonEnabled();
+    [self.floatingButtonSwitch addTarget:self
+        action:@selector(floatingButtonSwitchChanged:)
+        forControlEvents:UIControlEventValueChanged];
+    CGSize switchSize = self.floatingButtonSwitch.bounds.size;
+    self.floatingButtonSwitch.frame = CGRectMake(
+        width - 32 - switchSize.width, fit.height + 20,
+        switchSize.width, switchSize.height);
+    self.floatingButtonSwitch.autoresizingMask =
+        UIViewAutoresizingFlexibleLeftMargin;
+    [header addSubview:self.floatingButtonSwitch];
     self.tableView.tableHeaderView = header;
 
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
@@ -2034,6 +2101,11 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self.tableView reloadData]; // reflect detail-page edits
+    self.floatingButtonSwitch.on = LCDesktopFloatingButtonEnabled();
+}
+
+- (void)floatingButtonSwitchChanged:(UISwitch *)sender {
+    LCDesktopSetFloatingButtonEnabled(sender.on, YES);
 }
 
 // Share the ledger JSON (backup / move to a new phone). Import is not
@@ -2500,7 +2572,10 @@ static void LCDesktopUpdateOverlayVisibility(void) {
             UISceneActivationStateForegroundActive) {
         LCDesktopOverlayWindow.windowScene = activeScene;
     }
-    BOOL hide = LCDesktopGuestAppInFront();
+    // Manual switch wins over the automatic logic: while manually
+    // off, guest enter/exit must never bring the button back.
+    BOOL hide = !LCDesktopFloatingButtonEnabled() ||
+                LCDesktopGuestAppInFront();
     if (LCDesktopOverlayWindow.hidden != hide) {
         LCDesktopOverlayWindow.hidden = hide;
     }
@@ -2508,6 +2583,77 @@ static void LCDesktopUpdateOverlayVisibility(void) {
 
 static UIView *LCDesktopCapsuleView = nil;
 static BOOL LCDesktopSuppressTap = NO;
+
+// Shake to restore: while the button is manually hidden the list
+// cannot be opened, so shaking the phone in the LiveContainer UI is
+// the way back without restarting. Only acts while manually off and
+// no guest app is in front, so a guest app's own shake handling is
+// never interfered with (in-process guest sets lcGuestAppId, windowed
+// guest covers the window -- both make LCDesktopGuestAppInFront true).
+static void LCDesktopHandleShake(UIEventSubtype motion) {
+    if (motion != UIEventSubtypeMotionShake) return;
+    if (LCDesktopFloatingButtonEnabled()) return;
+    if (UIApplication.sharedApplication.applicationState !=
+        UIApplicationStateActive) return;
+    if (LCDesktopGuestAppInFront()) return;
+    static NSTimeInterval lastRestore = 0;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (now - lastRestore < 1.0) return; // VC + window may both fire
+    lastRestore = now;
+    LCDesktopSetFloatingButtonEnabled(YES, NO);
+    UINotificationFeedbackGenerator *feedback =
+        [UINotificationFeedbackGenerator new];
+    [feedback notificationOccurred:UINotificationFeedbackTypeSuccess];
+}
+
+@interface UIWindow (LCDesktopShake)
+- (void)lcDesktop_motionEnded:(UIEventSubtype)motion
+                    withEvent:(UIEvent *)event;
+@end
+
+@implementation UIWindow (LCDesktopShake)
+- (void)lcDesktop_motionEnded:(UIEventSubtype)motion
+                    withEvent:(UIEvent *)event {
+    LCDesktopHandleShake(motion);
+    [self lcDesktop_motionEnded:motion withEvent:event]; // original
+}
+@end
+
+@interface UIViewController (LCDesktopShake)
+- (void)lcDesktop_motionEnded:(UIEventSubtype)motion
+                    withEvent:(UIEvent *)event;
+@end
+
+@implementation UIViewController (LCDesktopShake)
+- (void)lcDesktop_motionEnded:(UIEventSubtype)motion
+                    withEvent:(UIEvent *)event {
+    LCDesktopHandleShake(motion);
+    [self lcDesktop_motionEnded:motion withEvent:event]; // original
+}
+@end
+
+// Safe swizzle that does not touch the inherited UIResponder method:
+// add the hook as the class's own motionEnded, point the hook
+// selector at the original implementation.
+static void LCDesktopInstallShakeHooks(void) {
+    SEL originalSel = @selector(motionEnded:withEvent:);
+    SEL hookSel = @selector(lcDesktop_motionEnded:withEvent:);
+    for (Class cls in @[UIWindow.class, UIViewController.class]) {
+        Method original = class_getInstanceMethod(cls, originalSel);
+        Method hook = class_getInstanceMethod(cls, hookSel);
+        if (!original || !hook) continue;
+        BOOL added = class_addMethod(cls, originalSel,
+            method_getImplementation(hook),
+            method_getTypeEncoding(hook));
+        if (added) {
+            class_replaceMethod(cls, hookSel,
+                method_getImplementation(original),
+                method_getTypeEncoding(original));
+        } else {
+            method_exchangeImplementations(original, hook);
+        }
+    }
+}
 
 // Poll + lifecycle observers driving hide/restore. The poll is the
 // safety net for guest shrink/close paths that fire no notification
@@ -2517,6 +2663,7 @@ static BOOL LCDesktopSuppressTap = NO;
 static void LCDesktopEnsureVisibilityMachinery(void) {
     static dispatch_once_t observersOnce;
     dispatch_once(&observersOnce, ^{
+        LCDesktopInstallShakeHooks();
         NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
         for (NSNotificationName name in @[
                  UIApplicationDidBecomeActiveNotification,
@@ -2618,13 +2765,18 @@ static void LCDesktopEnsureVisibilityMachinery(void) {
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
             initWithTarget:self action:@selector(buttonPanned:)];
         [button addGestureRecognizer:pan];
+        UILongPressGestureRecognizer *longPress =
+            [[UILongPressGestureRecognizer alloc]
+                initWithTarget:self action:@selector(buttonLongPressed:)];
+        longPress.minimumPressDuration = 0.5;
+        [button addGestureRecognizer:longPress];
 
         UIViewController *root = [UIViewController new];
         root.view.backgroundColor = UIColor.clearColor;
         [root.view addSubview:capsule];
         [root.view addSubview:button];
         LCDesktopOverlayWindow.rootViewController = root;
-        LCDesktopOverlayWindow.hidden = NO;
+        LCDesktopOverlayWindow.hidden = !LCDesktopFloatingButtonEnabled();
         LCDesktopUpdateOverlayVisibility();
     });
 }
@@ -2667,6 +2819,41 @@ static void LCDesktopEnsureVisibilityMachinery(void) {
                 window.center = CGPointMake(snappedX, window.center.y);
             } completion:nil];
     }
+}
+
+// Long press: hide the button right away (shake brings it back).
++ (void)buttonLongPressed:(UILongPressGestureRecognizer *)press {
+    if (press.state == UIGestureRecognizerStateEnded ||
+        press.state == UIGestureRecognizerStateCancelled ||
+        press.state == UIGestureRecognizerStateFailed) {
+        // If the touch-up never reaches buttonTapped (sheet took
+        // over), do not leave the next real tap swallowed. The delay
+        // lets a touch-up tap consume the flag first.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            LCDesktopSuppressTap = NO;
+        });
+        return;
+    }
+    if (press.state != UIGestureRecognizerStateBegan) return;
+    LCDesktopSuppressTap = YES;
+    [self buttonReleased];
+    UIViewController *top = LCDesktopTopViewController();
+    if (!top || top.presentedViewController) return;
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:nil message:nil
+        preferredStyle:UIAlertControllerStyleActionSheet];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"隐藏悬浮按钮"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            LCDesktopSetFloatingButtonEnabled(NO, YES);
+        }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView =
+        LCDesktopOverlayWindow;
+    sheet.popoverPresentationController.sourceRect =
+        LCDesktopOverlayWindow.bounds;
+    [top presentViewController:sheet animated:YES completion:nil];
 }
 
 + (void)buttonTapped {
