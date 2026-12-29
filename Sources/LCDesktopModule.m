@@ -337,6 +337,100 @@ static NSDictionary *LCDesktopBuildProfile(NSArray<LCDesktopApp *> *selected,
     };
 }
 
+#pragma mark - Shortcut building / signing
+
+// Per-app shortcut: URL action holding the launch URL, then Open URLs.
+// Same action shapes as a hand-built shortcut (verified against exported
+// samples). The shortcut file can only carry a glyph+color icon; the real
+// app icon is saved to Photos separately for the add-to-home-screen step.
+static NSDictionary *LCDesktopBuildShortcut(LCDesktopApp *app) {
+    NSString *urlUUID = NSUUID.UUID.UUIDString;
+    return @{
+        @"WFQuickActionSurfaces": @[],
+        @"WFWorkflowActions": @[
+            @{@"WFWorkflowActionIdentifier": @"is.workflow.actions.url",
+              @"WFWorkflowActionParameters": @{
+                  @"UUID": urlUUID,
+                  @"WFURLActionURL": @{
+                      @"Value": @{@"attachmentsByRange": @{},
+                                  @"string": [app launchURLString]},
+                      @"WFSerializationType": @"WFTextTokenString"}}},
+            @{@"WFWorkflowActionIdentifier": @"is.workflow.actions.openurl",
+              @"WFWorkflowActionParameters": @{
+                  @"UUID": NSUUID.UUID.UUIDString,
+                  @"WFInput": @{
+                      @"Value": @{@"OutputName": @"URL",
+                                  @"OutputUUID": urlUUID,
+                                  @"Type": @"ActionOutput"},
+                      @"WFSerializationType": @"WFTextTokenAttachment"}}},
+        ],
+        @"WFWorkflowClientVersion": @"3612.0.1.1",
+        @"WFWorkflowHasOutputFallback": @NO,
+        @"WFWorkflowHasShortcutInputVariables": @NO,
+        @"WFWorkflowIcon": @{@"WFWorkflowIconGlyphNumber": @59867,
+                             @"WFWorkflowIconStartColor": @2071128575},
+        @"WFWorkflowImportQuestions": @[],
+        @"WFWorkflowInputContentItemClasses": @[],
+        @"WFWorkflowMinimumClientVersion": @900,
+        @"WFWorkflowMinimumClientVersionString": @"900",
+        @"WFWorkflowName": app.name ?: @"App",
+        @"WFWorkflowOutputContentItemClasses": @[],
+        @"WFWorkflowTypes": @[],
+    };
+}
+
+// iOS 15+ only imports signed .shortcut files. Sign via Shortcuty
+// (POST multipart, JSON response with base64 AEA1 payload). The unsigned
+// plist (app name + launch URL) is uploaded to that third-party server.
+static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
+                                  void (^done)(NSData * _Nullable signedData,
+                                               NSError * _Nullable error)) {
+    NSString *boundary = [NSString stringWithFormat:@"----LCDesktop%@",
+                          NSUUID.UUID.UUIDString];
+    NSMutableData *body = [NSMutableData data];
+    [body appendData:[[NSString stringWithFormat:
+        @"--%@\r\nContent-Disposition: form-data; name=\"file\"; "
+        @"filename=\"%@\"\r\nContent-Type: application/octet-stream\r\n\r\n",
+        boundary, fileName] dataUsingEncoding:NSUTF8StringEncoding]];
+    [body appendData:unsignedData];
+    [body appendData:[[NSString stringWithFormat:@"\r\n--%@--\r\n", boundary]
+        dataUsingEncoding:NSUTF8StringEncoding]];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:@"https://sign.shortcuty.app/api/v1/sign?response=json"]];
+    request.HTTPMethod = @"POST";
+    request.timeoutInterval = 60;
+    [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+    [request setValue:[NSString stringWithFormat:
+        @"multipart/form-data; boundary=%@", boundary]
+        forHTTPHeaderField:@"Content-Type"];
+    request.HTTPBody = body;
+    [[NSURLSession.sharedSession dataTaskWithRequest:request
+        completionHandler:^(NSData *data, NSURLResponse *response,
+                            NSError *error) {
+        NSData *signedData = nil;
+        NSError *failure = error;
+        if (!failure && data) {
+            NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data
+                options:0 error:&failure];
+            NSString *b64 = json[@"file"][@"content_base64"];
+            if ([json[@"success"] boolValue] && b64.length > 0) {
+                signedData = [[NSData alloc]
+                    initWithBase64EncodedString:b64 options:0];
+            }
+            if (signedData.length < 4 ||
+                memcmp(signedData.bytes, "AEA1", 4) != 0) {
+                signedData = nil;
+                failure = [NSError errorWithDomain:@"LCDesktop" code:1
+                    userInfo:@{NSLocalizedDescriptionKey:
+                        @"签名服务返回异常"}];
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            done(signedData, failure);
+        });
+    }] resume];
+}
+
 #pragma mark - UI
 
 @interface LCDesktopListViewController : UITableViewController
@@ -345,6 +439,8 @@ static NSDictionary *LCDesktopBuildProfile(NSArray<LCDesktopApp *> *selected,
 @property (nonatomic, strong) UIBarButtonItem *selectAllItem;
 @property (nonatomic, strong) UIBarButtonItem *generateItem;
 @property (nonatomic) BOOL fastLaunch;
+@property (nonatomic, strong) UIDocumentInteractionController *docController;
+@property (nonatomic) BOOL generatingShortcut;
 @end
 
 @implementation LCDesktopListViewController
@@ -372,7 +468,8 @@ static NSDictionary *LCDesktopBuildProfile(NSArray<LCDesktopApp *> *selected,
     // Hint: one profile carries every selected icon, so batch-selecting
     // avoids installing a profile per app.
     UILabel *hint = [UILabel new];
-    hint.text = @"一次勾选多个 App，只需安装一个描述文件，图标会一起出现在桌面。";
+    hint.text = @"勾选多个 App 批量生成图标（一个描述文件）；"
+                @"左滑或长按单个 App 可生成快捷指令。";
     hint.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     hint.textColor = UIColor.secondaryLabelColor;
     hint.numberOfLines = 0;
@@ -476,6 +573,132 @@ static NSDictionary *LCDesktopBuildProfile(NSArray<LCDesktopApp *> *selected,
         initWithActivityItems:@[url] applicationActivities:nil];
     share.popoverPresentationController.barButtonItem = self.toolbarItems.firstObject;
     [self presentViewController:share animated:YES completion:nil];
+}
+
+#pragma mark Per-app shortcut
+
+- (NSString *)safeFileName:(NSString *)name {
+    NSCharacterSet *bad = [NSCharacterSet
+        characterSetWithCharactersInString:@"/\\:*?\"<>|"];
+    NSString *clean = [[name componentsSeparatedByCharactersInSet:bad]
+        componentsJoinedByString:@"-"];
+    return clean.length > 0 ? clean : @"App";
+}
+
+- (void)generateShortcutForApp:(LCDesktopApp *)app {
+    if (self.generatingShortcut) return;
+    NSDictionary *shortcut = LCDesktopBuildShortcut(app);
+    NSError *error = nil;
+    NSData *unsignedData = [NSPropertyListSerialization
+        dataWithPropertyList:shortcut
+        format:NSPropertyListBinaryFormat_v1_0 options:0 error:&error];
+    if (!unsignedData) {
+        [self showAlert:[NSString stringWithFormat:@"生成失败：%@", error]];
+        return;
+    }
+    NSString *fileName = [[self safeFileName:app.name]
+        stringByAppendingPathExtension:@"shortcut"];
+    NSString *unsignedPath = [NSTemporaryDirectory()
+        stringByAppendingPathComponent:
+            [[self safeFileName:app.name]
+                stringByAppendingString:@".unsigned.shortcut"]];
+    [unsignedData writeToFile:unsignedPath atomically:YES];
+
+    self.generatingShortcut = YES;
+    UIAlertController *progress = [UIAlertController
+        alertControllerWithTitle:@"生成快捷指令"
+        message:[NSString stringWithFormat:@"正在为「%@」签名…", app.name]
+        preferredStyle:UIAlertControllerStyleAlert];
+    [self presentViewController:progress animated:YES completion:nil];
+
+    __weak typeof(self) weakSelf = self;
+    LCDesktopSignShortcut(unsignedData, fileName,
+        ^(NSData *signedData, NSError *signError) {
+        typeof(self) self = weakSelf;
+        if (!self) return;
+        self.generatingShortcut = NO;
+        [progress dismissViewControllerAnimated:YES completion:^{
+            if (signedData) {
+                NSString *signedPath = [NSTemporaryDirectory()
+                    stringByAppendingPathComponent:fileName];
+                [signedData writeToFile:signedPath atomically:YES];
+                [self saveIconToPhotos:app];
+                [self presentShortcutFile:signedPath app:app];
+            } else {
+                [self showSignFailure:app unsignedPath:unsignedPath
+                                error:signError];
+            }
+        }];
+    });
+}
+
+- (void)showSignFailure:(LCDesktopApp *)app
+           unsignedPath:(NSString *)unsignedPath
+                  error:(NSError *)error {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"签名失败"
+        message:[NSString stringWithFormat:
+            @"%@\n检查网络后重试，或先导出未签名文件。",
+            error.localizedDescription ?: @"未知错误"]
+        preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"重试"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            [weakSelf generateShortcutForApp:app];
+        }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"导出未签名文件"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            UIActivityViewController *share = [[UIActivityViewController alloc]
+                initWithActivityItems:@[[NSURL fileURLWithPath:unsignedPath]]
+                applicationActivities:nil];
+            share.popoverPresentationController.sourceView = weakSelf.view;
+            [weakSelf presentViewController:share animated:YES completion:nil];
+        }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+// LC's Info.plist declares NSPhotoLibraryAddUsageDescription, so saving
+// via UIKit is safe (no Photos framework link needed). The icon lands in
+// Photos for the manual pick during add-to-home-screen.
+- (void)saveIconToPhotos:(LCDesktopApp *)app {
+    if (!app.icon) return;
+    if (![NSBundle.mainBundle objectForInfoDictionaryKey:
+            @"NSPhotoLibraryAddUsageDescription"]) return;
+    UIImageWriteToSavedPhotosAlbum(app.icon, nil, nil, nil);
+}
+
+- (void)presentShortcutFile:(NSString *)path app:(LCDesktopApp *)app {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"快捷指令已生成"
+        message:[NSString stringWithFormat:
+            @"点「导入」后在快捷指令 App 里点「添加快捷指令」。\n"
+            @"加到桌面：长按该指令 → 分享 → 添加到主屏幕 → "
+            @"点图标选相册里的「%@」图标 → 添加。\n"
+            @"（图标已存入相册）", app.name]
+        preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"导入"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            typeof(self) self = weakSelf;
+            if (!self) return;
+            self.docController = [UIDocumentInteractionController
+                interactionControllerWithURL:[NSURL fileURLWithPath:path]];
+            if (![self.docController
+                    presentOpenInMenuFromRect:self.view.bounds
+                    inView:self.view animated:YES]) {
+                UIActivityViewController *share =
+                    [[UIActivityViewController alloc]
+                        initWithActivityItems:@[[NSURL fileURLWithPath:path]]
+                        applicationActivities:nil];
+                share.popoverPresentationController.sourceView = self.view;
+                [self presentViewController:share animated:YES completion:nil];
+            }
+        }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"稍后"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)showAlert:(NSString *)message {
@@ -585,6 +808,43 @@ static NSDictionary *LCDesktopBuildProfile(NSArray<LCDesktopApp *> *selected,
     [tableView reloadRowsAtIndexPaths:@[indexPath]
                      withRowAnimation:UITableViewRowAnimationNone];
     [self updateSelectionUI];
+}
+
+// Trailing swipe and long-press both offer the per-app shortcut route.
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
+    trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 0) return nil;
+    LCDesktopApp *app = self.apps[(NSUInteger)indexPath.row];
+    __weak typeof(self) weakSelf = self;
+    UIContextualAction *action = [UIContextualAction
+        contextualActionWithStyle:UIContextualActionStyleNormal
+        title:@"快捷指令"
+        handler:^(UIContextualAction *act, UIView *view,
+                  void (^done)(BOOL)) {
+            done(YES);
+            [weakSelf generateShortcutForApp:app];
+        }];
+    action.backgroundColor = UIColor.systemIndigoColor;
+    action.image = [UIImage systemImageNamed:@"bolt.fill"];
+    return [UISwipeActionsConfiguration configurationWithActions:@[action]];
+}
+
+- (UIContextMenuConfiguration *)tableView:(UITableView *)tableView
+    contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath
+    point:(CGPoint)point {
+    if (indexPath.section == 0) return nil;
+    LCDesktopApp *app = self.apps[(NSUInteger)indexPath.row];
+    __weak typeof(self) weakSelf = self;
+    return [UIContextMenuConfiguration configurationWithIdentifier:nil
+        previewProvider:nil
+        actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggested) {
+            UIAction *make = [UIAction actionWithTitle:@"生成快捷指令"
+                image:[UIImage systemImageNamed:@"bolt.fill"]
+                identifier:nil handler:^(UIAction *act) {
+                    [weakSelf generateShortcutForApp:app];
+                }];
+            return [UIMenu menuWithTitle:app.name children:@[make]];
+        }];
 }
 
 @end
