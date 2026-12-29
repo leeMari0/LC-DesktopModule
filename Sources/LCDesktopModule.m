@@ -14,7 +14,9 @@
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <SafariServices/SafariServices.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
