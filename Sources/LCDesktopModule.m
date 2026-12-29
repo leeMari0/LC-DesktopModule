@@ -11,6 +11,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dlfcn.h>
 
 #pragma mark - Host detection
 
@@ -234,15 +235,21 @@ static NSArray<LCDesktopApp *> *LCDesktopScanApps(void) {
 // one ledger; falls back to Documents when the group path is unknown.
 //
 // Record fields: name, bundleIdentifier, originalBundleIdentifier,
-// bundleName, version, buildVersion, launchURL, installURL, sourceURL,
-// origin (source-match / manual / captured / unknown), firstSeen,
-// lastSeen (ISO-8601), installed (bool), isShared (bool).
+// bundleName, version, buildVersion, launchURL, installURL,
+// installFilePath, installFileOrigin, sourceURL,
+// origin (source-match / manual / captured / local-file / unknown),
+// firstSeen, lastSeen (ISO-8601), installed (bool), isShared (bool).
 // Uninstalled apps keep their record with installed=false.
 //
 // installURL provenance, most trustworthy first: captured (the actual
 // download URL observed in-process at install time) and manual (user
 // pasted it) are never overwritten by source-match (inferred by matching
 // bundle id + version against the user's added AltStore sources).
+// Apps installed from a local IPA file have no link: installFilePath
+// records the file instead (origin=local-file), captured in-process at
+// install time or matched reliably from a leftover IPA whose packaged
+// bundle identifier equals the record's. No reliable signal -> both
+// fields stay empty; nothing is ever guessed from a file name.
 
 static NSString *LCDesktopISODateString(NSDate *date) {
     static NSISO8601DateFormatter *formatter = nil;
@@ -269,7 +276,166 @@ static NSString *LCDesktopOriginLabel(NSString *origin) {
     if ([origin isEqualToString:@"captured"]) return @"安装时捕获";
     if ([origin isEqualToString:@"manual"]) return @"手动补录";
     if ([origin isEqualToString:@"source-match"]) return @"源匹配推断";
+    if ([origin isEqualToString:@"local-file"]) return @"本地 IPA 文件";
     return @"未记录";
+}
+
+static NSString *LCDesktopFileOriginLabel(NSString *origin) {
+    if ([origin isEqualToString:@"local-file"]) return @"安装时捕获";
+    if ([origin isEqualToString:@"inbox-match"]) return @"文件包内标识匹配";
+    if ([origin isEqualToString:@"manual"]) return @"手动补录";
+    return @"未记录";
+}
+
+// Suppresses local-file capture while this module itself scans/reads
+// leftover IPAs, so our own reads never become pending candidates.
+static BOOL LCDesktopSuppressFileCapture = NO;
+
+// --- Leftover IPA inspection -------------------------------------------
+// Read Payload/<App>.app/Info.plist straight out of an .ipa (zip) via
+// the central directory, without extracting anything. Returns the
+// packaged CFBundleIdentifier (and version via out param), or nil when
+// the file is not a readable IPA. This is the only reliable way to tie
+// a leftover file to an installed record -- file names are never used.
+static uint16_t LCDesktopReadU16(const uint8_t *b) {
+    return (uint16_t)(b[0] | (b[1] << 8));
+}
+static uint32_t LCDesktopReadU32(const uint8_t *b) {
+    return (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
+           ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+}
+
+static NSString *LCDesktopBundleIdInIPA(NSString *path, NSString **versionOut) {
+    if (versionOut) *versionOut = nil;
+    NSFileHandle *handle = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!handle) return nil;
+    NSString *result = nil;
+    @try {
+        unsigned long long size = [handle seekToEndOfFile];
+        if (size < 22) return nil;
+        unsigned long long tailLen = MIN(size, (unsigned long long)66000);
+        [handle seekToFileOffset:size - tailLen];
+        NSData *tail = [handle readDataOfLength:(NSUInteger)tailLen];
+        const uint8_t *tb = tail.bytes;
+        NSInteger eocd = -1;
+        for (NSInteger i = (NSInteger)tail.length - 22; i >= 0; i--) {
+            if (LCDesktopReadU32(tb + i) == 0x06054b50) { eocd = i; break; }
+        }
+        if (eocd < 0) return nil;
+        uint32_t count = LCDesktopReadU16(tb + eocd + 10);
+        uint32_t cdSize = LCDesktopReadU32(tb + eocd + 12);
+        uint32_t cdOffset = LCDesktopReadU32(tb + eocd + 16);
+        if (cdOffset == 0xFFFFFFFF || cdSize > 16 * 1024 * 1024) return nil;
+        [handle seekToFileOffset:cdOffset];
+        NSData *cd = [handle readDataOfLength:cdSize];
+        const uint8_t *cb = cd.bytes;
+        NSUInteger pos = 0;
+        for (uint32_t i = 0; i < count && pos + 46 <= cd.length; i++) {
+            if (LCDesktopReadU32(cb + pos) != 0x02014b50) break;
+            uint16_t method = LCDesktopReadU16(cb + pos + 10);
+            uint32_t compSize = LCDesktopReadU32(cb + pos + 20);
+            uint32_t uncompSize = LCDesktopReadU32(cb + pos + 24);
+            uint16_t nameLen = LCDesktopReadU16(cb + pos + 28);
+            uint16_t extraLen = LCDesktopReadU16(cb + pos + 30);
+            uint16_t commentLen = LCDesktopReadU16(cb + pos + 32);
+            uint32_t localOffset = LCDesktopReadU32(cb + pos + 42);
+            if (pos + 46 + nameLen > cd.length) break;
+            NSString *name = [[NSString alloc]
+                initWithBytes:cb + pos + 46 length:nameLen
+                encoding:NSUTF8StringEncoding] ?: @"";
+            pos += 46 + nameLen + extraLen + commentLen;
+            NSArray<NSString *> *parts = [name componentsSeparatedByString:@"/"];
+            if (parts.count != 3 ||
+                ![parts[0] isEqualToString:@"Payload"] ||
+                ![parts[1] hasSuffix:@".app"] ||
+                ![parts[2] isEqualToString:@"Info.plist"]) {
+                continue;
+            }
+            if (compSize > 4 * 1024 * 1024 || uncompSize > 8 * 1024 * 1024) {
+                return nil;
+            }
+            [handle seekToFileOffset:localOffset];
+            NSData *local = [handle readDataOfLength:30];
+            if (local.length < 30 ||
+                LCDesktopReadU32(local.bytes) != 0x04034b50) return nil;
+            uint16_t lNameLen = LCDesktopReadU16((const uint8_t *)local.bytes + 26);
+            uint16_t lExtraLen = LCDesktopReadU16((const uint8_t *)local.bytes + 28);
+            [handle seekToFileOffset:(unsigned long long)localOffset + 30 +
+                                     lNameLen + lExtraLen];
+            NSData *packed = [handle readDataOfLength:compSize];
+            if (packed.length != compSize) return nil;
+            NSData *plistData = nil;
+            if (method == 0) {
+                plistData = packed;
+            } else if (method == 8 && uncompSize > 0) {
+                // Raw-deflate via libcompression, resolved at runtime so
+                // the single-clang CI build needs no extra link flags.
+                typedef size_t (*LCDesktopDecodeFn)(void *, size_t,
+                    const void *, size_t, void *, int);
+                static LCDesktopDecodeFn decode = NULL;
+                static dispatch_once_t decodeOnce;
+                dispatch_once(&decodeOnce, ^{
+                    decode = (LCDesktopDecodeFn)dlsym(
+                        RTLD_DEFAULT, "compression_decode_buffer");
+                });
+                if (!decode) return nil;
+                NSMutableData *out = [NSMutableData dataWithLength:uncompSize];
+                // COMPRESSION_ZLIB = raw DEFLATE in libcompression terms.
+                size_t decoded = decode(out.mutableBytes, uncompSize,
+                    packed.bytes, packed.length, NULL, 0x205);
+                if (decoded != uncompSize) return nil;
+                plistData = out;
+            } else {
+                return nil;
+            }
+            id plist = [NSPropertyListSerialization
+                propertyListWithData:plistData options:0 format:nil error:nil];
+            if ([plist isKindOfClass:NSDictionary.class]) {
+                NSString *bundleId = plist[@"CFBundleIdentifier"];
+                if ([bundleId isKindOfClass:NSString.class] &&
+                    bundleId.length > 0) {
+                    result = bundleId;
+                    if (versionOut) {
+                        NSString *v = plist[@"CFBundleShortVersionString"];
+                        *versionOut = [v isKindOfClass:NSString.class] ? v : nil;
+                    }
+                }
+            }
+            return result;
+        }
+    } @catch (NSException *exception) {
+        return nil;
+    } @finally {
+        [handle closeFile];
+    }
+    return result;
+}
+
+// IPA files still sitting in Documents/Inbox (share-sheet imports) or
+// Documents itself. Top level only; returns {path, mtime(NSDate)}.
+static NSArray<NSDictionary *> *LCDesktopLeftoverIPAFiles(void) {
+    NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
+    NSString *docs = LCDesktopDocumentsPath();
+    if (docs.length == 0) return out;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *dir in @[[docs stringByAppendingPathComponent:@"Inbox"],
+                            docs]) {
+        for (NSString *file in [fm contentsOfDirectoryAtPath:dir error:nil]
+                 ?: @[]) {
+            if (![file.pathExtension.lowercaseString isEqualToString:@"ipa"]) {
+                continue;
+            }
+            NSString *path = [dir stringByAppendingPathComponent:file];
+            NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
+            if (![attrs[NSFileType] isEqualToString:NSFileTypeRegular]) {
+                continue;
+            }
+            [out addObject:@{@"path": path,
+                             @"mtime": attrs[NSFileModificationDate]
+                                 ?: [NSDate distantPast]}];
+        }
+    }
+    return out;
 }
 
 @interface LCDesktopLedger : NSObject
@@ -282,10 +448,13 @@ static NSString *LCDesktopOriginLabel(NSString *origin) {
 - (NSMutableDictionary *)recordForBundleName:(NSString *)bundleName;
 - (NSArray<NSMutableDictionary *> *)uninstalledRecords;
 - (void)recordPendingURLString:(NSString *)urlString;
+- (void)recordPendingFilePath:(NSString *)path;
 - (void)applyManualInstallURL:(NSString *)urlString
                     forRecord:(NSMutableDictionary *)record;
-- (void)associatePendingURLString:(NSString *)urlString
-                        forRecord:(NSMutableDictionary *)record;
+- (void)applyManualInstallFilePath:(NSString *)path
+                         forRecord:(NSMutableDictionary *)record;
+- (void)associatePendingEntry:(NSDictionary *)entry
+                    forRecord:(NSMutableDictionary *)record;
 - (void)refreshSourceMatchesWithCompletion:(void (^)(BOOL changed))completion;
 - (NSURL *)exportFileURL;
 - (BOOL)importLedgerData:(NSData *)data error:(NSError **)error;
@@ -342,12 +511,20 @@ static NSString *LCDesktopOriginLabel(NSString *origin) {
     self.syncCount = [root[@"syncCount"] integerValue];
     for (NSDictionary *record in root[@"records"] ?: @[]) {
         if ([record isKindOfClass:NSDictionary.class]) {
-            [self.records addObject:[record mutableCopy]];
+            NSMutableDictionary *mutable = [record mutableCopy];
+            // Ledgers written before installFilePath existed.
+            if (!mutable[@"installFilePath"]) mutable[@"installFilePath"] = @"";
+            if (!mutable[@"installFileOrigin"]) {
+                mutable[@"installFileOrigin"] = @"";
+            }
+            [self.records addObject:mutable];
         }
     }
     for (NSDictionary *entry in root[@"pending"] ?: @[]) {
+        // Older ledgers only have {url, time}; kind defaults to url.
         if ([entry isKindOfClass:NSDictionary.class] &&
-            [entry[@"url"] isKindOfClass:NSString.class]) {
+            ([entry[@"url"] isKindOfClass:NSString.class] ||
+             [entry[@"path"] isKindOfClass:NSString.class])) {
             [self.pending addObject:[entry mutableCopy]];
         }
     }
@@ -426,13 +603,110 @@ static NSString *LCDesktopOriginLabel(NSString *origin) {
     self.pending = kept;
 }
 
+// Recent leftover IPAs (Inbox/Documents) become pending file candidates
+// stamped with the file's modification time, so the same freshness rules
+// as captured downloads decide adoption. Files already recorded on a
+// record, or already pending, are not re-added (a consumed candidate
+// must not resurrect on every sync).
+- (void)refreshPendingFromLeftoverFiles:(NSArray<NSDictionary *> *)files {
+    NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:-7 * 24 * 3600];
+    NSMutableSet<NSString *> *known = [NSMutableSet set];
+    for (NSDictionary *entry in self.pending) {
+        if (entry[@"path"]) [known addObject:entry[@"path"]];
+    }
+    for (NSDictionary *record in self.records) {
+        if ([record[@"installFilePath"] length] > 0) {
+            [known addObject:record[@"installFilePath"]];
+        }
+    }
+    for (NSDictionary *file in files) {
+        NSDate *mtime = file[@"mtime"];
+        if ([mtime compare:cutoff] == NSOrderedAscending) continue;
+        if ([known containsObject:file[@"path"]]) continue;
+        [self.pending addObject:[@{
+            @"kind": @"file",
+            @"path": file[@"path"],
+            @"time": LCDesktopISODateString(mtime),
+        } mutableCopy]];
+        [known addObject:file[@"path"]];
+    }
+}
+
+// Stock apps with no link and no path: fill the path only when a
+// leftover IPA's packaged bundle identifier matches the record exactly
+// (version breaks ties between several files; still ambiguous -> leave
+// empty rather than guess).
+- (void)backfillLocalFilePathsFromLeftoverFiles:(NSArray<NSDictionary *> *)files {
+    if (files.count == 0) return;
+    static NSMutableDictionary<NSString *, NSDictionary *> *cache = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [NSMutableDictionary dictionary]; });
+    NSMutableArray<NSDictionary *> *identified = [NSMutableArray array];
+    LCDesktopSuppressFileCapture = YES;
+    for (NSDictionary *file in files) {
+        NSString *key = [NSString stringWithFormat:@"%@|%@",
+            file[@"path"], LCDesktopISODateString(file[@"mtime"])];
+        NSDictionary *hit = cache[key];
+        if (!hit) {
+            NSString *version = nil;
+            NSString *bundleId =
+                LCDesktopBundleIdInIPA(file[@"path"], &version);
+            hit = @{@"bundleId": bundleId ?: @"",
+                    @"version": version ?: @""};
+            cache[key] = hit;
+        }
+        if ([hit[@"bundleId"] length] > 0) {
+            [identified addObject:@{@"path": file[@"path"],
+                                    @"bundleId": hit[@"bundleId"],
+                                    @"version": hit[@"version"]}];
+        }
+    }
+    LCDesktopSuppressFileCapture = NO;
+    if (identified.count == 0) return;
+    for (NSMutableDictionary *record in self.records) {
+        if (![record[@"installed"] boolValue]) continue;
+        if ([record[@"installURL"] length] > 0) continue;
+        if ([record[@"installFilePath"] length] > 0) continue;
+        NSMutableArray<NSDictionary *> *matches = [NSMutableArray array];
+        for (NSDictionary *candidate in identified) {
+            if ([candidate[@"bundleId"]
+                    isEqualToString:(record[@"originalBundleIdentifier"] ?: @"")] ||
+                [candidate[@"bundleId"]
+                    isEqualToString:(record[@"bundleIdentifier"] ?: @"")]) {
+                [matches addObject:candidate];
+            }
+        }
+        NSDictionary *chosen = nil;
+        if (matches.count == 1) {
+            chosen = matches.firstObject;
+        } else if (matches.count > 1 && [record[@"version"] length] > 0) {
+            NSMutableArray<NSDictionary *> *sameVersion =
+                [NSMutableArray array];
+            for (NSDictionary *candidate in matches) {
+                if ([candidate[@"version"] isEqualToString:record[@"version"]]) {
+                    [sameVersion addObject:candidate];
+                }
+            }
+            if (sameVersion.count == 1) chosen = sameVersion.firstObject;
+        }
+        if (chosen) {
+            record[@"installFilePath"] = chosen[@"path"];
+            record[@"installFileOrigin"] = @"inbox-match";
+            record[@"origin"] = @"local-file";
+        }
+    }
+}
+
 // Upsert the scanned apps into the ledger. New bundles and version
-// changes adopt the most recent captured download URL (origin=captured).
+// changes adopt the most recent captured pending entry -- a download
+// URL (origin=captured) or a local IPA file (origin=local-file).
 // The very first sync never adopts: every pre-existing app looks "new"
-// then, and a stray pending URL would land on the wrong app. It stays
+// then, and a stray pending entry would land on the wrong app. It stays
 // in pending for manual association from the detail page instead.
 - (void)syncWithApps:(NSArray<LCDesktopApp *> *)apps {
     [self loadIfNeeded];
+    NSArray<NSDictionary *> *leftoverFiles = LCDesktopLeftoverIPAFiles();
+    [self refreshPendingFromLeftoverFiles:leftoverFiles];
     NSDate *now = [NSDate date];
     NSString *nowString = LCDesktopISODateString(now);
     BOOL firstSync = (self.syncCount == 0);
@@ -459,6 +733,8 @@ static NSString *LCDesktopOriginLabel(NSString *origin) {
             record[@"firstSeen"] = nowString;
             record[@"origin"] = @"unknown";
             record[@"installURL"] = @"";
+            record[@"installFilePath"] = @"";
+            record[@"installFileOrigin"] = @"";
             record[@"sourceURL"] = @"";
             // Reinstall under a new bundle folder (…_<timestamp>.app):
             // carry the link over from the vanished record of the same
@@ -480,8 +756,12 @@ static NSString *LCDesktopOriginLabel(NSString *origin) {
                     donor = candidate;
                 }
             }
-            if (donor && [donor[@"installURL"] length] > 0) {
-                record[@"installURL"] = donor[@"installURL"];
+            if (donor && ([donor[@"installURL"] length] > 0 ||
+                          [donor[@"installFilePath"] length] > 0)) {
+                record[@"installURL"] = donor[@"installURL"] ?: @"";
+                record[@"installFilePath"] = donor[@"installFilePath"] ?: @"";
+                record[@"installFileOrigin"] =
+                    donor[@"installFileOrigin"] ?: @"";
                 record[@"sourceURL"] = donor[@"sourceURL"] ?: @"";
                 record[@"origin"] = donor[@"origin"] ?: @"unknown";
                 if (donor[@"firstSeen"]) record[@"firstSeen"] = donor[@"firstSeen"];
@@ -507,10 +787,14 @@ static NSString *LCDesktopOriginLabel(NSString *origin) {
             ? @"" : (NSBundle.mainBundle.bundleIdentifier ?: @"");
         record[@"installed"] = @YES;
         record[@"lastSeen"] = nowString;
+        if (!record[@"installFilePath"]) record[@"installFilePath"] = @"";
+        if (!record[@"installFileOrigin"]) record[@"installFileOrigin"] = @"";
 
-        BOOL carriedLink = isNew && [record[@"installURL"] length] > 0 &&
-            ([record[@"origin"] isEqualToString:@"manual"] ||
-             [record[@"origin"] isEqualToString:@"captured"]);
+        BOOL carriedLink = isNew &&
+            (([record[@"installURL"] length] > 0 &&
+              ([record[@"origin"] isEqualToString:@"manual"] ||
+               [record[@"origin"] isEqualToString:@"captured"])) ||
+             [record[@"installFilePath"] length] > 0);
         if (!firstSync && !carriedLink && (isNew || versionChanged)) {
             NSDate *earliest = [now dateByAddingTimeInterval:-2 * 3600];
             if (versionChanged && previousLastSeen) {
@@ -524,8 +808,21 @@ static NSString *LCDesktopOriginLabel(NSString *origin) {
             }
             NSMutableDictionary *pending = [self latestPendingSince:earliest];
             if (pending) {
-                record[@"installURL"] = pending[@"url"];
-                record[@"origin"] = @"captured";
+                // The adopted entry describes this install event, so it
+                // replaces the other kind's stale value.
+                if ([pending[@"kind"] isEqualToString:@"file"] &&
+                    [pending[@"path"] length] > 0) {
+                    record[@"installFilePath"] = pending[@"path"];
+                    record[@"installFileOrigin"] = @"local-file";
+                    record[@"installURL"] = @"";
+                    record[@"sourceURL"] = @"";
+                    record[@"origin"] = @"local-file";
+                } else if ([pending[@"url"] length] > 0) {
+                    record[@"installURL"] = pending[@"url"];
+                    record[@"origin"] = @"captured";
+                    record[@"installFilePath"] = @"";
+                    record[@"installFileOrigin"] = @"";
+                }
                 [self.pending removeObject:pending];
             }
         }
@@ -541,6 +838,7 @@ static NSString *LCDesktopOriginLabel(NSString *origin) {
             record[@"installed"] = @NO; // keep the record, mark uninstalled
         }
     }
+    [self backfillLocalFilePathsFromLeftoverFiles:leftoverFiles];
     [self prunePending];
     [self save];
 }
@@ -568,6 +866,29 @@ static NSString *LCDesktopOriginLabel(NSString *origin) {
     });
 }
 
+- (void)recordPendingFilePath:(NSString *)path {
+    if (path.length == 0 || LCDesktopSuppressFileCapture) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self loadIfNeeded];
+        // Copy + read + unzip of one install fire several events for the
+        // same path; keep one pending entry and refresh its time.
+        for (NSMutableDictionary *entry in self.pending) {
+            if ([entry[@"path"] isEqualToString:path]) {
+                entry[@"time"] = LCDesktopISODateString([NSDate date]);
+                [self save];
+                return;
+            }
+        }
+        [self.pending addObject:[@{
+            @"kind": @"file",
+            @"path": path,
+            @"time": LCDesktopISODateString([NSDate date]),
+        } mutableCopy]];
+        [self prunePending];
+        [self save];
+    });
+}
+
 - (void)applyManualInstallURL:(NSString *)urlString
                     forRecord:(NSMutableDictionary *)record {
     [self loadIfNeeded];
@@ -575,19 +896,54 @@ static NSString *LCDesktopOriginLabel(NSString *origin) {
         stringByTrimmingCharactersInSet:
             NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
     record[@"installURL"] = trimmed;
-    record[@"origin"] = trimmed.length > 0 ? @"manual" : @"unknown";
-    if (trimmed.length == 0) record[@"sourceURL"] = @"";
+    if (trimmed.length > 0) {
+        record[@"origin"] = @"manual";
+    } else {
+        record[@"sourceURL"] = @"";
+        record[@"origin"] = [record[@"installFilePath"] length] > 0
+            ? @"local-file" : @"unknown";
+    }
     [self save];
 }
 
-- (void)associatePendingURLString:(NSString *)urlString
-                        forRecord:(NSMutableDictionary *)record {
+- (void)applyManualInstallFilePath:(NSString *)path
+                         forRecord:(NSMutableDictionary *)record {
     [self loadIfNeeded];
-    record[@"installURL"] = urlString ?: @"";
-    record[@"origin"] = @"captured";
+    NSString *trimmed = [path
+        stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+    record[@"installFilePath"] = trimmed;
+    record[@"installFileOrigin"] = trimmed.length > 0 ? @"manual" : @"";
+    if ([record[@"installURL"] length] == 0) {
+        record[@"origin"] = trimmed.length > 0 ? @"local-file" : @"unknown";
+    }
+    [self save];
+}
+
+- (void)associatePendingEntry:(NSDictionary *)entry
+                    forRecord:(NSMutableDictionary *)record {
+    [self loadIfNeeded];
+    if ([entry[@"kind"] isEqualToString:@"file"] &&
+        [entry[@"path"] length] > 0) {
+        record[@"installFilePath"] = entry[@"path"];
+        record[@"installFileOrigin"] = @"local-file";
+        NSString *origin = record[@"origin"] ?: @"unknown";
+        if ([record[@"installURL"] length] == 0 ||
+            [origin isEqualToString:@"source-match"] ||
+            [origin isEqualToString:@"unknown"]) {
+            record[@"origin"] = @"local-file";
+        }
+    } else if ([entry[@"url"] length] > 0) {
+        record[@"installURL"] = entry[@"url"];
+        record[@"origin"] = @"captured";
+    }
     NSMutableArray *kept = [NSMutableArray array];
-    for (NSMutableDictionary *entry in self.pending) {
-        if (![entry[@"url"] isEqualToString:urlString]) [kept addObject:entry];
+    for (NSMutableDictionary *candidate in self.pending) {
+        BOOL same = ([entry[@"path"] length] > 0 &&
+                     [candidate[@"path"] isEqualToString:entry[@"path"]]) ||
+                    ([entry[@"url"] length] > 0 &&
+                     [candidate[@"url"] isEqualToString:entry[@"url"]]);
+        if (!same) [kept addObject:candidate];
     }
     self.pending = kept;
     [self save];
@@ -742,7 +1098,8 @@ static NSString *LCDesktopOriginLabel(NSString *origin) {
             if (![record[@"installed"] boolValue]) continue;
             NSString *origin = record[@"origin"] ?: @"unknown";
             if ([origin isEqualToString:@"manual"] ||
-                [origin isEqualToString:@"captured"]) continue;
+                [origin isEqualToString:@"captured"] ||
+                [origin isEqualToString:@"local-file"]) continue;
             NSArray<NSDictionary *> *matches = nil;
             for (NSString *key in @[record[@"originalBundleIdentifier"] ?: @"",
                                     record[@"bundleIdentifier"] ?: @""]) {
@@ -807,7 +1164,7 @@ static NSString *LCDesktopOriginLabel(NSString *origin) {
         ![root[@"records"] isKindOfClass:NSArray.class]) {
         if (error && !*error) {
             *error = [NSError errorWithDomain:@"LCDesktopLedger" code:1
-                userInfo:@{NSLocalizedDescriptionKey: @"台账文件格式不对"}];
+                userInfo:@{NSLocalizedDescriptionKey: @"记录文件格式不对"}];
         }
         return NO;
     }
@@ -820,17 +1177,31 @@ static NSString *LCDesktopOriginLabel(NSString *origin) {
         NSMutableDictionary *existing = [self recordForBundleName:bundleName];
         if (!existing) {
             NSMutableDictionary *record = [incoming mutableCopy];
+            if (!record[@"installFilePath"]) record[@"installFilePath"] = @"";
+            if (!record[@"installFileOrigin"]) {
+                record[@"installFileOrigin"] = @"";
+            }
             record[@"installed"] = @NO; // next sync re-marks what exists
             [self.records addObject:record];
             continue;
         }
         BOOL existingStrong =
             [existing[@"origin"] isEqualToString:@"manual"] ||
-            [existing[@"origin"] isEqualToString:@"captured"];
+            [existing[@"origin"] isEqualToString:@"captured"] ||
+            [existing[@"origin"] isEqualToString:@"local-file"];
         if (!existingStrong && [incoming[@"installURL"] length] > 0) {
             existing[@"installURL"] = incoming[@"installURL"];
             existing[@"sourceURL"] = incoming[@"sourceURL"] ?: @"";
             existing[@"origin"] = incoming[@"origin"] ?: @"unknown";
+        }
+        if ([existing[@"installFilePath"] length] == 0 &&
+            [incoming[@"installFilePath"] length] > 0) {
+            existing[@"installFilePath"] = incoming[@"installFilePath"];
+            existing[@"installFileOrigin"] =
+                incoming[@"installFileOrigin"] ?: @"";
+            if ([existing[@"installURL"] length] == 0) {
+                existing[@"origin"] = @"local-file";
+            }
         }
     }
     [self save];
@@ -922,6 +1293,228 @@ static void LCDesktopCaptureURL(NSURL *url) {
 
 @end
 
+#pragma mark - Local IPA file capture
+
+// Observe (never intercept) .ipa file access in the host process: a
+// local install has to copy or read the file somehow. Paths inside
+// LiveContainer's own working areas are ignored -- a downloaded IPA
+// staged in tmp/Caches would otherwise be recorded as a "local file"
+// and shadow the real download URL captured above. What remains is
+// user-visible locations: Documents/Inbox, Documents, file-provider
+// and security-scoped external paths. Extraction itself likely runs
+// through C zip code (fopen), which these hooks cannot see; the copy
+// into the sandbox and the Inbox/Documents scan are the safety net.
+static BOOL LCDesktopShouldCaptureIPAFilePath(NSString *path) {
+    if (LCDesktopSuppressFileCapture || path.length == 0) return NO;
+    if (![path.pathExtension.lowercaseString isEqualToString:@"ipa"]) {
+        return NO;
+    }
+    NSString *standard = path.stringByStandardizingPath;
+    NSMutableArray<NSString *> *ignored = [NSMutableArray array];
+    NSString *tmp = NSTemporaryDirectory().stringByStandardizingPath;
+    if (tmp.length > 0) [ignored addObject:tmp];
+    NSString *home = NSHomeDirectory();
+    [ignored addObject:[home stringByAppendingPathComponent:@"Library/Caches"]];
+    NSString *docs = LCDesktopDocumentsPath();
+    if (docs.length > 0) {
+        [ignored addObject:[docs stringByAppendingPathComponent:@"Applications"]];
+        [ignored addObject:[docs stringByAppendingPathComponent:@"Data"]];
+    }
+    NSString *sharedRoot = LCDesktopSharedRootPath();
+    if (sharedRoot.length > 0) {
+        [ignored addObject:
+            [sharedRoot stringByAppendingPathComponent:@"Applications"]];
+        [ignored addObject:[sharedRoot stringByAppendingPathComponent:@"Data"]];
+    }
+    if (NSBundle.mainBundle.bundlePath.length > 0) {
+        [ignored addObject:NSBundle.mainBundle.bundlePath];
+    }
+    [ignored addObject:@"/System"];
+    [ignored addObject:@"/usr"];
+    for (NSString *prefix in ignored) {
+        NSString *standardPrefix = prefix.stringByStandardizingPath;
+        if ([standard isEqualToString:standardPrefix] ||
+            [standard hasPrefix:[standardPrefix stringByAppendingString:@"/"]]) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+static void LCDesktopCaptureIPAFilePath(NSString *path) {
+    if (!LCDesktopShouldCaptureIPAFilePath(path)) return;
+    [LCDesktopLedger.sharedLedger recordPendingFilePath:path];
+}
+
+static void LCDesktopCaptureIPAFileURL(NSURL *url) {
+    if (url.isFileURL) LCDesktopCaptureIPAFilePath(url.path);
+}
+
+@interface NSFileManager (LCDesktopCapture)
+- (BOOL)lcd_copyItemAtPath:(NSString *)src toPath:(NSString *)dst
+                     error:(NSError **)error;
+- (BOOL)lcd_moveItemAtPath:(NSString *)src toPath:(NSString *)dst
+                     error:(NSError **)error;
+- (BOOL)lcd_linkItemAtPath:(NSString *)src toPath:(NSString *)dst
+                     error:(NSError **)error;
+- (BOOL)lcd_copyItemAtURL:(NSURL *)src toURL:(NSURL *)dst
+                    error:(NSError **)error;
+- (BOOL)lcd_moveItemAtURL:(NSURL *)src toURL:(NSURL *)dst
+                    error:(NSError **)error;
+- (BOOL)lcd_linkItemAtURL:(NSURL *)src toURL:(NSURL *)dst
+                    error:(NSError **)error;
+@end
+
+@implementation NSFileManager (LCDesktopCapture)
+- (BOOL)lcd_copyItemAtPath:(NSString *)src toPath:(NSString *)dst
+                     error:(NSError **)error {
+    LCDesktopCaptureIPAFilePath(src);
+    return [self lcd_copyItemAtPath:src toPath:dst error:error];
+}
+- (BOOL)lcd_moveItemAtPath:(NSString *)src toPath:(NSString *)dst
+                     error:(NSError **)error {
+    LCDesktopCaptureIPAFilePath(src);
+    return [self lcd_moveItemAtPath:src toPath:dst error:error];
+}
+- (BOOL)lcd_linkItemAtPath:(NSString *)src toPath:(NSString *)dst
+                     error:(NSError **)error {
+    LCDesktopCaptureIPAFilePath(src);
+    return [self lcd_linkItemAtPath:src toPath:dst error:error];
+}
+- (BOOL)lcd_copyItemAtURL:(NSURL *)src toURL:(NSURL *)dst
+                    error:(NSError **)error {
+    LCDesktopCaptureIPAFileURL(src);
+    return [self lcd_copyItemAtURL:src toURL:dst error:error];
+}
+- (BOOL)lcd_moveItemAtURL:(NSURL *)src toURL:(NSURL *)dst
+                    error:(NSError **)error {
+    LCDesktopCaptureIPAFileURL(src);
+    return [self lcd_moveItemAtURL:src toURL:dst error:error];
+}
+- (BOOL)lcd_linkItemAtURL:(NSURL *)src toURL:(NSURL *)dst
+                    error:(NSError **)error {
+    LCDesktopCaptureIPAFileURL(src);
+    return [self lcd_linkItemAtURL:src toURL:dst error:error];
+}
+@end
+
+@interface NSData (LCDesktopCapture)
++ (instancetype)lcd_dataWithContentsOfFile:(NSString *)path;
++ (instancetype)lcd_dataWithContentsOfURL:(NSURL *)url;
++ (instancetype)lcd_dataWithContentsOfFile:(NSString *)path
+    options:(NSDataReadingOptions)options error:(NSError **)error;
++ (instancetype)lcd_dataWithContentsOfURL:(NSURL *)url
+    options:(NSDataReadingOptions)options error:(NSError **)error;
+- (instancetype)lcd_initWithContentsOfFile:(NSString *)path;
+- (instancetype)lcd_initWithContentsOfURL:(NSURL *)url;
+- (instancetype)lcd_initWithContentsOfFile:(NSString *)path
+    options:(NSDataReadingOptions)options error:(NSError **)error;
+- (instancetype)lcd_initWithContentsOfURL:(NSURL *)url
+    options:(NSDataReadingOptions)options error:(NSError **)error;
+@end
+
+@implementation NSData (LCDesktopCapture)
++ (instancetype)lcd_dataWithContentsOfFile:(NSString *)path {
+    LCDesktopCaptureIPAFilePath(path);
+    return [self lcd_dataWithContentsOfFile:path];
+}
++ (instancetype)lcd_dataWithContentsOfURL:(NSURL *)url {
+    LCDesktopCaptureIPAFileURL(url);
+    return [self lcd_dataWithContentsOfURL:url];
+}
++ (instancetype)lcd_dataWithContentsOfFile:(NSString *)path
+    options:(NSDataReadingOptions)options error:(NSError **)error {
+    LCDesktopCaptureIPAFilePath(path);
+    return [self lcd_dataWithContentsOfFile:path options:options error:error];
+}
++ (instancetype)lcd_dataWithContentsOfURL:(NSURL *)url
+    options:(NSDataReadingOptions)options error:(NSError **)error {
+    LCDesktopCaptureIPAFileURL(url);
+    return [self lcd_dataWithContentsOfURL:url options:options error:error];
+}
+- (instancetype)lcd_initWithContentsOfFile:(NSString *)path {
+    LCDesktopCaptureIPAFilePath(path);
+    return [self lcd_initWithContentsOfFile:path];
+}
+- (instancetype)lcd_initWithContentsOfURL:(NSURL *)url {
+    LCDesktopCaptureIPAFileURL(url);
+    return [self lcd_initWithContentsOfURL:url];
+}
+- (instancetype)lcd_initWithContentsOfFile:(NSString *)path
+    options:(NSDataReadingOptions)options error:(NSError **)error {
+    LCDesktopCaptureIPAFilePath(path);
+    return [self lcd_initWithContentsOfFile:path options:options error:error];
+}
+- (instancetype)lcd_initWithContentsOfURL:(NSURL *)url
+    options:(NSDataReadingOptions)options error:(NSError **)error {
+    LCDesktopCaptureIPAFileURL(url);
+    return [self lcd_initWithContentsOfURL:url options:options error:error];
+}
+@end
+
+@interface NSFileHandle (LCDesktopCapture)
++ (instancetype)lcd_fileHandleForReadingAtPath:(NSString *)path;
++ (instancetype)lcd_fileHandleForReadingFromURL:(NSURL *)url
+                                         error:(NSError **)error;
+@end
+
+@implementation NSFileHandle (LCDesktopCapture)
++ (instancetype)lcd_fileHandleForReadingAtPath:(NSString *)path {
+    LCDesktopCaptureIPAFilePath(path);
+    return [self lcd_fileHandleForReadingAtPath:path];
+}
++ (instancetype)lcd_fileHandleForReadingFromURL:(NSURL *)url
+                                         error:(NSError **)error {
+    LCDesktopCaptureIPAFileURL(url);
+    return [self lcd_fileHandleForReadingFromURL:url error:error];
+}
+@end
+
+static void LCDesktopSwizzleMethod(Class cls, BOOL isClassMethod,
+                                   NSString *name) {
+    SEL original = NSSelectorFromString(name);
+    SEL swizzled = NSSelectorFromString([@"lcd_" stringByAppendingString:name]);
+    Method originalMethod = isClassMethod
+        ? class_getClassMethod(cls, original)
+        : class_getInstanceMethod(cls, original);
+    Method swizzledMethod = isClassMethod
+        ? class_getClassMethod(cls, swizzled)
+        : class_getInstanceMethod(cls, swizzled);
+    if (originalMethod && swizzledMethod) {
+        method_exchangeImplementations(originalMethod, swizzledMethod);
+    }
+}
+
+static void LCDesktopInstallLocalFileCaptureHooks(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        for (NSString *name in @[@"copyItemAtPath:toPath:error:",
+                                 @"moveItemAtPath:toPath:error:",
+                                 @"linkItemAtPath:toPath:error:",
+                                 @"copyItemAtURL:toURL:error:",
+                                 @"moveItemAtURL:toURL:error:",
+                                 @"linkItemAtURL:toURL:error:"]) {
+            LCDesktopSwizzleMethod(NSFileManager.class, NO, name);
+        }
+        for (NSString *name in @[@"dataWithContentsOfFile:",
+                                 @"dataWithContentsOfURL:",
+                                 @"dataWithContentsOfFile:options:error:",
+                                 @"dataWithContentsOfURL:options:error:"]) {
+            LCDesktopSwizzleMethod(NSData.class, YES, name);
+        }
+        for (NSString *name in @[@"initWithContentsOfFile:",
+                                 @"initWithContentsOfURL:",
+                                 @"initWithContentsOfFile:options:error:",
+                                 @"initWithContentsOfURL:options:error:"]) {
+            LCDesktopSwizzleMethod(NSData.class, NO, name);
+        }
+        LCDesktopSwizzleMethod(NSFileHandle.class, YES,
+                               @"fileHandleForReadingAtPath:");
+        LCDesktopSwizzleMethod(NSFileHandle.class, YES,
+                               @"fileHandleForReadingFromURL:error:");
+    });
+}
+
 // Exchange each pair exactly once; missing methods are skipped so a
 // future OS/LC change degrades to "no capture" instead of a crash.
 static void LCDesktopInstallCaptureHooks(void) {
@@ -947,6 +1540,7 @@ static void LCDesktopInstallCaptureHooks(void) {
                 method_exchangeImplementations(originalMethod, swizzledMethod);
             }
         }
+        LCDesktopInstallLocalFileCaptureHooks();
     });
 }
 
@@ -1087,6 +1681,7 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
 - (NSArray<NSArray<NSDictionary *> *> *)sections {
     NSMutableDictionary *record = self.record;
     NSString *installURL = record[@"installURL"] ?: @"";
+    NSString *installFilePath = record[@"installFilePath"] ?: @"";
     NSString *sourceURL = record[@"sourceURL"] ?: @"";
     NSMutableArray *info = [NSMutableArray array];
     NSString *version = record[@"version"] ?: @"";
@@ -1118,6 +1713,15 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
                       @"multiline": @YES}];
     [link addObject:@{@"title": @"链接来源",
                       @"value": LCDesktopOriginLabel(record[@"origin"])}];
+    [link addObject:@{@"title": @"安装文件",
+                      @"value": installFilePath.length > 0
+                          ? installFilePath : @"未记录",
+                      @"multiline": @YES}];
+    if (installFilePath.length > 0) {
+        [link addObject:@{@"title": @"文件来源",
+                          @"value": LCDesktopFileOriginLabel(
+                              record[@"installFileOrigin"])}];
+    }
     if (sourceURL.length > 0) {
         [link addObject:@{@"title": @"源地址", @"value": sourceURL,
                           @"multiline": @YES}];
@@ -1143,8 +1747,16 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
     [actions addObject:@{@"title": installURL.length > 0
                              ? @"编辑安装链接" : @"补录安装链接",
                          @"action": @"editInstall", @"icon": @"pencil"}];
+    if (installFilePath.length > 0) {
+        [actions addObject:@{@"title": @"复制安装文件路径",
+                             @"action": @"copyFilePath",
+                             @"icon": @"doc.on.doc"}];
+    }
+    [actions addObject:@{@"title": installFilePath.length > 0
+                             ? @"编辑安装文件路径" : @"补录安装文件路径",
+                         @"action": @"editFilePath", @"icon": @"folder"}];
     if (LCDesktopLedger.sharedLedger.pending.count > 0) {
-        [actions addObject:@{@"title": @"从捕获记录选择链接",
+        [actions addObject:@{@"title": @"从捕获记录选择",
                              @"action": @"pickPending",
                              @"icon": @"clock.arrow.circlepath"}];
     }
@@ -1173,7 +1785,7 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
 
 - (NSString *)tableView:(UITableView *)tableView
     titleForHeaderInSection:(NSInteger)section {
-    return @[@"应用信息", @"安装台账", @"操作"][(NSUInteger)section];
+    return @[@"应用信息", @"安装来源", @"操作"][(NSUInteger)section];
 }
 
 - (NSInteger)tableView:(UITableView *)tableView
@@ -1243,8 +1855,12 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
         }
     } else if ([action isEqualToString:@"editInstall"]) {
         [self editInstallURL];
+    } else if ([action isEqualToString:@"copyFilePath"]) {
+        [self copyText:self.record[@"installFilePath"] label:@"安装文件路径"];
+    } else if ([action isEqualToString:@"editFilePath"]) {
+        [self editInstallFilePath];
     } else if ([action isEqualToString:@"pickPending"]) {
-        [self pickPendingURL];
+        [self pickPendingEntry];
     }
 }
 
@@ -1292,26 +1908,55 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
     [self presentViewController:alert animated:YES completion:nil];
 }
 
-- (void)pickPendingURL {
+- (void)editInstallFilePath {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"安装文件路径"
+        message:@"粘贴这个 App 当初安装用的 IPA 文件路径，"
+                @"清空保存则删除记录。"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.text = self.record[@"installFilePath"];
+        field.placeholder = @"/var/mobile/…/app.ipa";
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"保存"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
+            typeof(self) self = weakSelf;
+            if (!self) return;
+            [LCDesktopLedger.sharedLedger
+                applyManualInstallFilePath:alert.textFields.firstObject.text
+                forRecord:self.record];
+            [self.tableView reloadData];
+        }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)pickPendingEntry {
     NSArray<NSMutableDictionary *> *pending =
         LCDesktopLedger.sharedLedger.pending;
     UIAlertController *sheet = [UIAlertController
-        alertControllerWithTitle:@"捕获到的下载链接"
+        alertControllerWithTitle:@"捕获到的安装记录"
         message:@"选一条关联到这个 App（安装时在 LiveContainer 里"
-                @"观察到的下载地址）。"
+                @"观察到的下载链接或 IPA 文件）。"
         preferredStyle:UIAlertControllerStyleActionSheet];
     __weak typeof(self) weakSelf = self;
     // Newest first.
     for (NSDictionary *entry in pending.reverseObjectEnumerator) {
-        NSString *url = entry[@"url"] ?: @"";
+        NSString *value = [entry[@"path"] length] > 0
+            ? entry[@"path"] : (entry[@"url"] ?: @"");
         NSString *title = [NSString stringWithFormat:@"%@  %@",
-            [self shortDate:entry[@"time"]], url];
+            [self shortDate:entry[@"time"]], value];
         [sheet addAction:[UIAlertAction actionWithTitle:title
             style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
                 typeof(self) self = weakSelf;
                 if (!self) return;
                 [LCDesktopLedger.sharedLedger
-                    associatePendingURLString:url forRecord:self.record];
+                    associatePendingEntry:entry forRecord:self.record];
                 [self.tableView reloadData];
             }]];
     }
@@ -1345,7 +1990,7 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"桌面与台账";
+    self.title = @"";
     self.apps = LCDesktopScanApps();
     // Ledger: upsert what is installed now, then backfill install links
     // from the user's sources in the background (manual/captured links
@@ -1356,14 +2001,14 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
     [ledger refreshSourceMatchesWithCompletion:^(BOOL changed) {
         if (changed) [weakSelf.tableView reloadData];
     }];
-    self.navigationController.navigationBar.prefersLargeTitles = YES;
+    self.navigationController.navigationBar.prefersLargeTitles = NO;
     self.navigationItem.largeTitleDisplayMode =
-        UINavigationItemLargeTitleDisplayModeAlways;
+        UINavigationItemLargeTitleDisplayModeNever;
     self.tableView.rowHeight = 56;
     self.tableView.separatorInset = UIEdgeInsetsMake(0, 68, 0, 0);
 
     UILabel *hint = [UILabel new];
-    hint.text = @"点 App 查看安装台账（安装链接、来源）；"
+    hint.text = @"点 App 查看安装链接和安装文件；"
                 @"左滑或长按可直接生成快捷指令，加到桌面后打开。";
     hint.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     hint.textColor = UIColor.secondaryLabelColor;
@@ -1396,7 +2041,7 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
 - (void)exportLedgerTapped {
     NSURL *fileURL = [LCDesktopLedger.sharedLedger exportFileURL];
     if (!fileURL) {
-        [self showAlert:@"台账导出失败"];
+        [self showAlert:@"导出失败"];
         return;
     }
     UIActivityViewController *share = [[UIActivityViewController alloc]
@@ -1612,7 +2257,9 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
         NSMutableArray<NSString *> *detail = [NSMutableArray array];
         if ([record[@"version"] length] > 0) [detail addObject:record[@"version"]];
         [detail addObject:[record[@"installURL"] length] > 0
-            ? @"已记录链接" : @"未记录链接"];
+            ? @"已记录链接"
+            : ([record[@"installFilePath"] length] > 0
+                   ? @"已记录文件路径" : @"未记录")];
         cell.detailTextLabel.text = [detail componentsJoinedByString:@" · "];
         cell.imageView.image = [self roundedIcon:nil];
         return cell;
@@ -1626,7 +2273,9 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
     NSDictionary *record = [LCDesktopLedger.sharedLedger
         recordForBundleName:app.bundleName];
     [detail addObject:[record[@"installURL"] length] > 0
-        ? @"已记录链接" : @"未记录链接"];
+        ? @"已记录链接"
+        : ([record[@"installFilePath"] length] > 0
+               ? @"已记录文件路径" : @"未记录")];
     cell.detailTextLabel.text = [detail componentsJoinedByString:@" · "];
     cell.imageView.image = [self roundedIcon:app.icon];
     return cell;
@@ -1664,7 +2313,7 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
     shortcut.image = [UIImage systemImageNamed:@"bolt.fill"];
     UIContextualAction *ledger = [UIContextualAction
         contextualActionWithStyle:UIContextualActionStyleNormal
-        title:@"台账"
+        title:@"安装记录"
         handler:^(UIContextualAction *act, UIView *view,
                   void (^done)(BOOL)) {
             done(YES);
@@ -1688,7 +2337,7 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
         previewProvider:nil
         actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggested) {
             NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
-            [items addObject:[UIAction actionWithTitle:@"查看台账"
+            [items addObject:[UIAction actionWithTitle:@"安装记录"
                 image:[UIImage systemImageNamed:@"list.bullet.rectangle"]
                 identifier:nil handler:^(UIAction *act) {
                     NSMutableDictionary *record = [LCDesktopLedger.sharedLedger
@@ -1720,6 +2369,10 @@ static void LCDesktopSignShortcut(NSData *unsignedData, NSString *fileName,
 
 static UIWindow *LCDesktopOverlayWindow = nil;
 
+@interface LCDesktopEntry : NSObject
++ (void)install;
+@end
+
 static UIViewController *LCDesktopTopViewController(void) {
     UIWindow *window = nil;
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
@@ -1737,36 +2390,74 @@ static UIViewController *LCDesktopTopViewController(void) {
     return top;
 }
 
-// Guest-running detection for hiding the floating button. Two signals,
-// either one hides (prefer hiding over showing inside a guest app):
-// 1. Host guard flips: in-process guest launch overwrites mainBundle and
-//    sets lcGuestAppId, so LCDesktopIsHostProcess() turns false.
-// 2. Multitask guest: the guest runs in a LiveProcess extension while this
-//    host process stays alive, so the guard stays true -- but the guest UI
-//    is hosted by an AppSceneViewController (DecoratedAppSceneViewController
-//    in windowed mode) inside our own window hierarchy. If one is visible
-//    on screen, a guest app is in front. When the guest is docked/closed
-//    and the LC UI is back, no visible AppScene VC remains and the button
-//    reappears.
-static BOOL LCDesktopVCIsVisibleGuestScene(UIViewController *vc) {
+// Guest-running detection for hiding the floating button.
+//
+// Two guest modes, two signals:
+// 1. In-process guest: lcGuestAppId is set while the guest owns this
+//    process. (Deliberately not the full host guard: after returning
+//    from a guest, parts of the guard -- mainBundle, guestAppInfo --
+//    may stay flipped even though the LiveContainer UI is back, which
+//    used to keep the button hidden forever. lcGuestAppId clearing is
+//    the reliable "back in the host UI" signal here; a classic guest
+//    exit kills the process and the constructor reinstalls anyway.)
+// 2. Multitask/windowed guest: the guest runs in a LiveProcess
+//    extension and its UI is hosted by an AppSceneViewController
+//    (DecoratedAppSceneViewController in windowed mode) inside our own
+//    window hierarchy. It only counts as "in front" when it is the
+//    frontmost covering content: a minimized/docked guest (small
+//    frame, or retained in the hierarchy behind the LiveContainer UI
+//    after closing) must not keep the button hidden -- that was the
+//    reported bug: shrink/exit the guest, back in LiveContainer, and
+//    the button never came back.
+static BOOL LCDesktopIsGuestSceneVC(UIViewController *vc) {
+    return [NSStringFromClass(vc.class)
+        containsString:@"AppSceneViewController"];
+}
+
+// Fraction of the window the VC's view visibly covers (0 when the view
+// is not in a window, hidden, or effectively transparent). The
+// converted rect accounts for minimize transforms.
+static CGFloat LCDesktopVCCoverage(UIViewController *vc) {
+    UIView *view = vc.view;
+    if (!view.window || view.hidden || view.alpha <= 0.01) return 0;
+    CGRect inWindow = [view convertRect:view.bounds toView:nil];
+    CGRect overlap = CGRectIntersection(inWindow, view.window.bounds);
+    if (CGRectIsNull(overlap) || CGRectIsEmpty(overlap)) return 0;
+    CGFloat windowArea = view.window.bounds.size.width *
+                         view.window.bounds.size.height;
+    if (windowArea <= 0) return 0;
+    return (overlap.size.width * overlap.size.height) / windowArea;
+}
+
+// Frontmost-content walk: presented VC first, then children in reverse
+// (topmost subview) order. A non-guest child covering most of the
+// window occludes everything below it, so the walk stops there; small
+// children (dock, bars) are looked past. A guest scene only hides the
+// button when it itself covers most of the window -- a shrunk guest
+// window leaves the LiveContainer UI usable, button included.
+static BOOL LCDesktopFrontmostGuestScene(UIViewController *vc) {
     if (!vc) return NO;
-    NSString *className = NSStringFromClass(vc.class);
-    if ([className containsString:@"AppSceneViewController"] &&
-        vc.view.window && !vc.view.hidden && vc.view.alpha > 0.01) {
-        CGRect inWindow = [vc.view convertRect:vc.view.bounds toView:nil];
-        if (CGRectIntersectsRect(inWindow, vc.view.window.bounds)) {
-            return YES;
-        }
+    if (vc.presentedViewController &&
+        LCDesktopVCCoverage(vc.presentedViewController) > 0.5) {
+        return LCDesktopFrontmostGuestScene(vc.presentedViewController);
     }
-    if (LCDesktopVCIsVisibleGuestScene(vc.presentedViewController)) return YES;
-    for (UIViewController *child in vc.childViewControllers) {
-        if (LCDesktopVCIsVisibleGuestScene(child)) return YES;
+    if (LCDesktopIsGuestSceneVC(vc)) {
+        return LCDesktopVCCoverage(vc) > 0.5;
+    }
+    for (UIViewController *child in vc.childViewControllers.reverseObjectEnumerator) {
+        if (LCDesktopVCCoverage(child) <= 0.01) continue;
+        if (LCDesktopFrontmostGuestScene(child)) return YES;
+        if (LCDesktopVCCoverage(child) > 0.5) return NO; // occludes below
     }
     return NO;
 }
 
 static BOOL LCDesktopGuestAppInFront(void) {
-    if (!LCDesktopIsHostProcess()) return YES;
+    NSString *guestAppId = LCDesktopDefaultsValue(@"lcGuestAppId");
+    if ([guestAppId isKindOfClass:NSString.class] &&
+        guestAppId.length > 0) {
+        return YES;
+    }
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:UIWindowScene.class] ||
             scene.activationState != UISceneActivationStateForegroundActive) {
@@ -1774,7 +2465,7 @@ static BOOL LCDesktopGuestAppInFront(void) {
         }
         for (UIWindow *window in ((UIWindowScene *)scene).windows) {
             if (window == LCDesktopOverlayWindow || window.hidden) continue;
-            if (LCDesktopVCIsVisibleGuestScene(window.rootViewController)) {
+            if (LCDesktopFrontmostGuestScene(window.rootViewController)) {
                 return YES;
             }
         }
@@ -1784,26 +2475,80 @@ static BOOL LCDesktopGuestAppInFront(void) {
 
 static NSTimer *LCDesktopVisibilityTimer = nil;
 
+// Reattach the overlay to a live foreground scene if its scene went
+// away (guest scene churn can disconnect the scene it was created
+// with, after which unhiding alone never shows it again), then apply
+// the hide/show decision. Called by the poll timer and by lifecycle
+// notifications, so returning to LiveContainer restores the button
+// even when no notification fires for the guest shrinking/closing.
 static void LCDesktopUpdateOverlayVisibility(void) {
-    if (!LCDesktopOverlayWindow) return;
+    if (!LCDesktopOverlayWindow) {
+        [LCDesktopEntry install];
+        return;
+    }
+    UIWindowScene *activeScene = nil;
+    for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
+        if ([candidate isKindOfClass:UIWindowScene.class] &&
+            candidate.activationState == UISceneActivationStateForegroundActive) {
+            activeScene = (UIWindowScene *)candidate;
+            break;
+        }
+    }
+    if (activeScene &&
+        LCDesktopOverlayWindow.windowScene != activeScene &&
+        LCDesktopOverlayWindow.windowScene.activationState !=
+            UISceneActivationStateForegroundActive) {
+        LCDesktopOverlayWindow.windowScene = activeScene;
+    }
     BOOL hide = LCDesktopGuestAppInFront();
     if (LCDesktopOverlayWindow.hidden != hide) {
         LCDesktopOverlayWindow.hidden = hide;
     }
 }
 
-@interface LCDesktopEntry : NSObject
-+ (void)install;
-@end
-
 static UIView *LCDesktopCapsuleView = nil;
 static BOOL LCDesktopSuppressTap = NO;
+
+// Poll + lifecycle observers driving hide/restore. The poll is the
+// safety net for guest shrink/close paths that fire no notification
+// (cheap: one runtime probe plus a bounded VC walk, twice a second,
+// only while the host process is alive); notifications make the common
+// return-to-host path restore immediately.
+static void LCDesktopEnsureVisibilityMachinery(void) {
+    static dispatch_once_t observersOnce;
+    dispatch_once(&observersOnce, ^{
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        for (NSNotificationName name in @[
+                 UIApplicationDidBecomeActiveNotification,
+                 UISceneDidActivateNotification,
+                 UIWindowDidBecomeKeyNotification]) {
+            [center addObserverForName:name object:nil
+                queue:NSOperationQueue.mainQueue
+                usingBlock:^(NSNotification *note) {
+                    LCDesktopUpdateOverlayVisibility();
+                }];
+        }
+    });
+    if (!LCDesktopVisibilityTimer || !LCDesktopVisibilityTimer.isValid) {
+        LCDesktopVisibilityTimer = [NSTimer
+            scheduledTimerWithTimeInterval:0.5 repeats:YES
+            block:^(NSTimer *timer) {
+                LCDesktopUpdateOverlayVisibility();
+            }];
+        [NSRunLoop.mainRunLoop addTimer:LCDesktopVisibilityTimer
+                                forMode:NSRunLoopCommonModes];
+    }
+}
 
 @implementation LCDesktopEntry
 
 + (void)install {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (LCDesktopOverlayWindow) return;
+        LCDesktopEnsureVisibilityMachinery();
+        if (LCDesktopOverlayWindow) {
+            LCDesktopUpdateOverlayVisibility();
+            return;
+        }
         UIWindowScene *scene = nil;
         for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
             if ([candidate isKindOfClass:UIWindowScene.class]) {
@@ -1880,18 +2625,7 @@ static BOOL LCDesktopSuppressTap = NO;
         [root.view addSubview:button];
         LCDesktopOverlayWindow.rootViewController = root;
         LCDesktopOverlayWindow.hidden = NO;
-        // Poll for guest-app-in-front and hide/show accordingly. Cheap:
-        // two runtime probes plus a bounded VC walk, twice a second.
         LCDesktopUpdateOverlayVisibility();
-        if (!LCDesktopVisibilityTimer) {
-            LCDesktopVisibilityTimer = [NSTimer
-                scheduledTimerWithTimeInterval:0.5 repeats:YES
-                block:^(NSTimer *timer) {
-                    LCDesktopUpdateOverlayVisibility();
-                }];
-            [NSRunLoop.mainRunLoop addTimer:LCDesktopVisibilityTimer
-                                    forMode:NSRunLoopCommonModes];
-        }
     });
 }
 
